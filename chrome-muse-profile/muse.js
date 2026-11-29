@@ -237,7 +237,16 @@
     else await newConversation(prepareBy);
     const startingEditor = await waitFor(editor, prepareBy);
     if (!startingEditor) throw new Error('Mở tab Muse và kiểm tra phiên đăng nhập.');
-    // Auto-clear any leftover draft (e.g. restored by Muse after STOP/timeout) so worker profiles never self-lock.
+    // Auto-clear any leftover draft or stuck attachment chips from a previous interrupted turn.
+    const removeAttachmentBtns = all(ROOT + ' button').filter(btn => {
+      if (!visible(btn)) return false;
+      const lbl = (btn.getAttribute('aria-label') || btn.title || '').trim();
+      return /^(remove|delete|close|xóa|gỡ|bỏ)/i.test(lbl);
+    });
+    for (const btn of removeAttachmentBtns) {
+      try { btn.click(); } catch {}
+    }
+    if (removeAttachmentBtns.length) await delay(200);
     if ((startingEditor.value ?? startingEditor.textContent ?? '').trim()) {
       try { fill(startingEditor, ''); } catch {}
       await delay(150);
@@ -298,7 +307,10 @@
         Math.min(deadline, Date.now() + 8000),
       );
     }
-    if (!sent) throw new Error('Muse chưa xác nhận đã gửi yêu cầu.');
+    if (!sent) {
+      setTimeout(() => { try { location.reload(); } catch {} }, 400);
+      throw new Error('Muse chưa xác nhận đã gửi yêu cầu — đã tự tải lại tab để dọn ô chat.');
+    }
 
     liveStage = 'Đã gửi prompt, chờ Muse bắt đầu tạo ' + (kind || 'phản hồi');
     let activeSent = main ? sent : null;
