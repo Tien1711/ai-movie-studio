@@ -1747,7 +1747,10 @@ async def color_comic_panel(video, scene, work, progress):
             err_low = str(first_err).lower()
             is_transient = any(
                 tok in err_low
-                for tok in ("quá thời gian chờ", "timeout", "chưa sẵn sàng", "đang có yêu cầu chạy", "mất kết nối")
+                for tok in (
+                    "quá thời gian chờ", "timeout", "chưa sẵn sàng",
+                    "đang có yêu cầu chạy", "mất kết nối", "tin nhắn nháp", "bản nháp", "đổi cuộc trò chuyện",
+                )
             )
             if not is_transient:
                 raise
@@ -1851,7 +1854,10 @@ async def render_comic(video, operation, work, progress):
                         raise
                 except Exception as col_err:
                     err_low = str(col_err).lower()
-                    if any(k in err_low for k in ("quá thời gian chờ", "timeout", "không làm được", "chưa tạo được")):
+                    if any(k in err_low for k in (
+                        "quá thời gian chờ", "timeout", "không làm được", "chưa tạo được",
+                        "tin nhắn nháp", "bản nháp", "đang có yêu cầu chạy", "mất kết nối", "đổi cuộc trò chuyện",
+                    )):
                         progress(index, "Muse quá tải ở khung này — giữ tạm khung gốc để chạy tiếp")
                         frame = new_asset(vid, "webp")
                         await asyncio.to_thread(image_to_webp, asset_path(vid, scene["comic_panel"]), frame)
