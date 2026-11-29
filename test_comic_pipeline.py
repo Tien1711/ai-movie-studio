@@ -320,7 +320,14 @@ def test_render_comic_skips_blocking_color_review_halt(tmp_path, monkeypatch):
         Image.new("RGB", (80, 120), "orange").save(output, format="PNG")
 
     async def fake_produce(_, shot, action, *args):
-        shot.update(clip="clip.mp4", qc={"passed": True})
+        shot.update(
+            clip="clip.mp4",
+            qc={
+                "passed": False,
+                "checks": {"duration": "fail", "resolution": "pass", "fps": "pass", "black": "pass", "freeze": "pass"},
+                "issues": ["Sai thời lượng: thực tế 10.0s, kỳ vọng 8.0s"],
+            },
+        )
 
     monkeypatch.setattr(wf.media, "generate_keyframe_image", fake_gen)
     monkeypatch.setattr(wf, "ask_json", AsyncMock(return_value={"score": 60, "issues": ["Nền trắng bị đổi màu"]}))
