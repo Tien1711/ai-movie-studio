@@ -20,7 +20,7 @@ echo  AI Movie Studio - Khoi dong Gateway + Web Studio (Man hinh chinh)
 echo ================================================================
 echo.
 
-echo [1/3] Kiem tra & khoi dong Muse Browser Gateway (cong 18787)...
+echo [1/3] Kiem tra va khoi dong Muse Browser Gateway (cong 18787)...
 powershell -NoProfile -Command "$c = Get-NetTCPConnection -LocalPort 18787 -State Listen -ErrorAction SilentlyContinue; if ($c) { exit 0 } else { exit 1 }"
 if errorlevel 1 (
     start "AI Movie Studio - Muse Browser Gateway" /min /D "%BASE_DIR%" cmd /k ""%NODE_EXE%" --env-file=.env scripts\muse_browser_gateway.mjs"
@@ -29,7 +29,7 @@ if errorlevel 1 (
     echo       Gateway 18787 dang chay san.
 )
 
-echo [2/3] Kiem tra & khoi dong AI Movie Studio Web Server (cong 8000)...
+echo [2/3] Kiem tra va khoi dong AI Movie Studio Web Server (cong 8000)...
 powershell -NoProfile -Command "$c = Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue; if ($c) { exit 0 } else { exit 1 }"
 if errorlevel 1 (
     start "AI Movie Studio - Web Server" /min /D "%BASE_DIR%" cmd /k ""%PYTHON_EXE%" app.py"

@@ -6,7 +6,7 @@ echo ================================================================
 echo  AI Movie Studio - Mo 5 Chrome Profile cu chay ngam (An Taskbar)
 echo  - KHONG tat trinh duyet Chrome ca nhan dang mo!
 echo  - Mo 5 profile: Profile 26 (1230), 27 (1231), 13 (a), 29 (1232), 30 (1233)
-echo  - An 5 icon khoi thanh Taskbar & day ra sau cua so chinh
+echo  - An 5 icon khoi thanh Taskbar va day ra sau cua so chinh
 echo ================================================================
 echo.
 
