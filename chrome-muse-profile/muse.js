@@ -239,10 +239,18 @@
     if (!startingEditor) throw new Error('Mở tab Muse và kiểm tra phiên đăng nhập.');
     const existingDraft = (startingEditor.value ?? startingEditor.textContent ?? '').trim();
     if (main && existingDraft) {
-      const isStudioDraft = /^(Output ONLY raw valid JSON|Generate and attach an actual|Extract recurring characters|Return a JSON object|Write a continuous film|Tra loi dung 1 tu:)/i.test(existingDraft);
+      const isStudioDraft = /^(Output ONLY raw valid JSON|Generate and attach an actual|Extract recurring characters|Return a JSON object|Write a continuous film|Tra loi dung 1 tu:|Say OK$)/i.test(existingDraft);
       if (!isStudioDraft) {
         throw new Error('Chat chính đang có tin nhắn nháp. Lưu hoặc xóa bản nháp để Studio tiếp tục.');
       }
+    }
+    const isMuseBooting = () => {
+      const text = (document.body?.innerText || '').toLowerCase();
+      return text.includes('đang khởi động') || text.includes('starting up') || text.includes('waking up');
+    };
+    if (isMuseBooting()) {
+      liveStage = 'Chờ Muse khởi động xong...';
+      await waitFor(() => !isMuseBooting(), Math.min(deadline, Date.now() + 35000));
     }
     attach(files);
     if (files.length) await delay(800);
@@ -274,11 +282,20 @@
     const send = await waitFor(sendButton, prepareBy);
     if (!send) throw new Error('Không tìm thấy nút gửi trong tab Muse.');
     send.click();
-    const sent = await waitFor(
+    let sent = await waitFor(
       () => main ? findUserTurn() : all(USER).length > previousUsers.size
         || all(ASSISTANT).length > previousAnswers.length || visible(document.querySelector(STOP)),
-      Math.min(deadline, Date.now() + 8000),
+      Math.min(deadline, Date.now() + 6000),
     );
+    if (!sent) {
+      const retrySend = sendButton();
+      if (retrySend) retrySend.click();
+      sent = await waitFor(
+        () => main ? findUserTurn() : all(USER).length > previousUsers.size
+          || all(ASSISTANT).length > previousAnswers.length || visible(document.querySelector(STOP)),
+        Math.min(deadline, Date.now() + 8000),
+      );
+    }
     if (!sent) throw new Error('Muse chưa xác nhận đã gửi yêu cầu.');
 
     liveStage = 'Đã gửi prompt, chờ Muse bắt đầu tạo ' + (kind || 'phản hồi');
