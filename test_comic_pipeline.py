@@ -205,3 +205,57 @@ def test_comic_keyframe_keeps_original_panel_and_rejects_color_drift(tmp_path, m
     assert current["frame_approved"] is False
     assert current["comic_panel"] == source.name
     assert wf.asset_path(vid, updates["scenes"][1]["frame"]).is_file()
+
+
+def test_plain_text_tagged_vision_blocks_avoid_json_and_parse_cleanly():
+    assert "json" not in comic.PAGE_INSTRUCTIONS.lower()
+    assert "json" not in comic.PROFILE_INSTRUCTIONS.lower()
+
+    panel_reply = (
+        "PANEL\n"
+        "BOX: 0.0, 0.0, 1.0, 1.0\n"
+        "SETTING: Elbaf Stormy Battlefield\n"
+        "CHARACTERS: Loki, Luffy\n"
+        "ACTION: Giant black dragon roars beneath lightning while Luffy leaps above.\n"
+        "NARRATION: Con rồng đen khổng lồ gầm vang giữa sấm sét.\n"
+        'LINE: Loki => "LOKI"!!!\n'
+        "LINE: Unknown => Cẩn thận phía trên!\n"
+        "END_PANEL\n"
+    )
+    rows = comic.parse_vision_rows(panel_reply)
+    assert len(rows) == 1
+    assert rows[0]["box"] == [0.0, 0.0, 1.0, 1.0]
+    assert rows[0]["characters"] == ["Loki", "Luffy"]
+    assert rows[0]["lines"] == [
+        {"speaker": "Loki", "text": '"LOKI"!!!'},
+        {"speaker": None, "text": "Cẩn thận phía trên!"},
+    ]
+
+    profile_reply = (
+        "CHARACTER\n"
+        "NAME: Loki\n"
+        "APPEARANCE: Giant horned dragon with jagged spines.\n"
+        "COLORS: jet black scales, cream belly\n"
+        "VOICE: male\n"
+        "END_ITEM\n"
+        "SETTING_PROFILE\n"
+        "NAME: Elbaf Stormy Battlefield\n"
+        "COLORS: dark storm clouds, white lightning\n"
+        "END_ITEM\n"
+    )
+    profiles = comic.parse_vision_rows(profile_reply)
+    assert profiles == [
+        {
+            "kind": "character",
+            "name": "Loki",
+            "appearance": "Giant horned dragon with jagged spines.",
+            "colors": "jet black scales, cream belly",
+            "voice": "male",
+        },
+        {
+            "kind": "setting",
+            "name": "Elbaf Stormy Battlefield",
+            "colors": "dark storm clouds, white lightning",
+        },
+    ]
+

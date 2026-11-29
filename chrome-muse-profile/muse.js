@@ -399,6 +399,11 @@
       }
       await delay(400);
     }
+    const stopBtn = document.querySelector(STOP);
+    if (visible(stopBtn)) {
+      try { stopBtn.click(); } catch {}
+      await delay(300);
+    }
     return { timedOut: true, needsApproval: visible(document.querySelector(APPROVAL)) };
   }
 

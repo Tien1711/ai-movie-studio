@@ -1566,6 +1566,7 @@ async def ask_comic_vision(system, user, reference, number, progress, cancel, af
             affinity = uuid.uuid4().hex
             progress(number, f"Muse chưa sẵn sàng. Thử lại sau {delay} giây.")
             await asyncio.sleep(delay)
+            progress(number, f"Đang thử lại đọc trang {number} trên profile khác...")
 
 
 async def analyze_comic_pages(video, progress):
@@ -1618,7 +1619,7 @@ async def analyze_comic_pages(video, progress):
                 progress(number, f"Đối chiếu nhân vật và hồ sơ màu trang {number}/{len(pages)}")
                 profiles, affinity = await ask_comic_vision(
                     comic_pipeline.PROFILE_INSTRUCTIONS,
-                    json.dumps({"chapter": video.get("title", ""), **requests}, ensure_ascii=False),
+                    comic_pipeline.profile_context(video.get("title", ""), requests),
                     reference, number, progress, cancel, affinity,
                 )
                 if not isinstance(profiles, list) or any(not isinstance(profile, dict) for profile in profiles):
@@ -1655,9 +1656,11 @@ async def review_comic_image(paths, instruction, locks):
     reference = await asyncio.to_thread(comic_pipeline.load_reference, paths)
     response = await ask_json(
         "You are reviewing comic-to-video continuity. " + instruction +
-        " Return only JSON with integer score from 0 to 100 and an issues array of concise Vietnamese "
-        "descriptions of actual mismatches. Any changed costume color or different face is a major mismatch.",
-        locks, reference_image=reference,
+        " Any changed costume color or different face is a major mismatch. "
+        "Reply in PLAIN TEXT ONLY (no code blocks, no markdown, no tools):\n"
+        "SCORE: integer 0 to 100\n"
+        "ISSUE: concise Vietnamese description of an actual mismatch (repeat ISSUE: for each mismatch, or write ISSUE: none if perfect).",
+        locks, reference_image=reference, response_parser=comic_pipeline.parse_review_response,
     )
     if (
         not isinstance(response, dict) or type(response.get("score")) is not int
