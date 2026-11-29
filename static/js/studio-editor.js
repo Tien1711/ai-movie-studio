@@ -1250,14 +1250,21 @@ function drawGuidedBoard(board, v) {
       '</small></div><span class="ms-badge">' +
       st +
       "</span></header>" +
-      '<div class="ms-pair"><div><div class="ms-media">' +
+      '<div class="ms-pair"><div><div class="ms-media" style="position:relative;">' +
       (s.frame
         ? '<img loading="lazy" src="' +
           mediaUrl(v, s, "frame") +
           '" alt="Ảnh mở đầu cảnh ' +
           index +
           '">'
-        : "<span>Ảnh mở đầu</span>") +
+        : s.comic_panel
+          ? '<img loading="lazy" src="' +
+            mediaUrl(v, s, "comic_panel") +
+            '" alt="Khung truyện gốc cảnh ' +
+            index +
+            '" style="opacity:0.92;">' +
+            '<span style="position:absolute;left:6px;bottom:6px;background:rgba(15,23,42,0.82);color:#fbbf24;font-size:10px;padding:2px 6px;border-radius:6px;pointer-events:none;">Khung gốc · chờ tô màu</span>'
+          : "<span>Ảnh mở đầu</span>") +
       "</div>" +
       '<div class="ms-tools">' +
       action(
