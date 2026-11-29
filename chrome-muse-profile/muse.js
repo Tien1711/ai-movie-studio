@@ -237,8 +237,12 @@
     else await newConversation(prepareBy);
     const startingEditor = await waitFor(editor, prepareBy);
     if (!startingEditor) throw new Error('Mở tab Muse và kiểm tra phiên đăng nhập.');
-    if (main && (startingEditor.value ?? startingEditor.textContent).trim()) {
-      throw new Error('Chat chính đang có tin nhắn nháp. Lưu hoặc xóa bản nháp để Studio tiếp tục.');
+    const existingDraft = (startingEditor.value ?? startingEditor.textContent ?? '').trim();
+    if (main && existingDraft) {
+      const isStudioDraft = /^(Output ONLY raw valid JSON|Generate and attach an actual|Extract recurring characters|Return a JSON object|Write a continuous film|Tra loi dung 1 tu:)/i.test(existingDraft);
+      if (!isStudioDraft) {
+        throw new Error('Chat chính đang có tin nhắn nháp. Lưu hoặc xóa bản nháp để Studio tiếp tục.');
+      }
     }
     attach(files);
     if (files.length) await delay(800);
