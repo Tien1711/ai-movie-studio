@@ -294,3 +294,43 @@ def test_color_comic_panel_softens_and_recovers_on_muse_refusal(tmp_path, monkey
     assert scene["frame_approved"] is True
 
 
+def test_render_comic_skips_blocking_color_review_halt(tmp_path, monkeypatch):
+    vid = "bv_87654322"
+    monkeypatch.setattr(wf.batch, "BATCH_DIR", tmp_path)
+    (tmp_path / vid).mkdir()
+    panel_file = wf.new_asset(vid, "webp")
+    Image.new("RGB", (80, 120), "gray").save(panel_file)
+    scene = {
+        "index": 2,
+        "comic_panel": panel_file.name,
+        "comic_source_color": False,
+        "prompt": "Cận cảnh một cánh tay.",
+        "setting": "Rừng đêm",
+        "characters": [],
+    }
+    video = {
+        "id": vid, "title": "Test", "aspect_ratio": "9:16", "voice": "Narrator",
+        "cast": [], "comic_settings": {}, "comic_pages": ["p1"], "comic_pages_done": 1,
+        "scenes": [scene],
+    }
+    monkeypatch.setattr(wf.batch, "muse_connection", lambda _: ("browser", "http://muse.test", "test-key"))
+    monkeypatch.setattr(wf.batch, "BATCH_MANAGER", SimpleNamespace(update_video=lambda *_: True))
+
+    async def fake_gen(prompt, url, key, output, aspect, reference):
+        Image.new("RGB", (80, 120), "orange").save(output, format="PNG")
+
+    async def fake_produce(_, shot, action, *args):
+        shot.update(clip="clip.mp4", qc={"passed": True})
+
+    monkeypatch.setattr(wf.media, "generate_keyframe_image", fake_gen)
+    monkeypatch.setattr(wf, "ask_json", AsyncMock(return_value={"score": 60, "issues": ["Nền trắng bị đổi màu"]}))
+    monkeypatch.setattr(wf, "produce", fake_produce)
+    monkeypatch.setattr(wf, "export", AsyncMock(return_value={"ok": True}))
+
+    assert asyncio.run(wf.render_comic(video, {}, tmp_path, lambda *_: None)) == {"ok": True}
+    assert scene["frame_approved"] is True
+    assert scene["visual_qc"]["passed"] is False
+    assert scene["approved"] is True
+
+
+

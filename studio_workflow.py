@@ -1820,7 +1820,14 @@ async def render_comic(video, operation, work, progress):
         if cancel.is_set():
             raise asyncio.CancelledError()
         if scene.get("comic_panel") and not scene.get("frame_approved"):
-            await color_comic_panel(video, scene, work, progress)
+            try:
+                await color_comic_panel(video, scene, work, progress)
+            except ValueError:
+                if scene.get("frame") and (scene.get("visual_qc") or {}).get("passed") is False:
+                    scene["frame_approved"] = True
+                    manager.update_video(vid, {"scenes": video["scenes"]})
+                else:
+                    raise
         if not scene.get("clip"):
             with tempfile.TemporaryDirectory(dir=directory(vid)) as temp:
                 await produce(video, scene, "clip", Path(temp), progress)
