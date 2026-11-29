@@ -596,7 +596,7 @@ async def write_beats(v, indexes):
         else "Output ONLY raw valid JSON with no markdown code fences, no intro text, and no explanation. "
         "Return only a JSON array of requested scenes. "
     )
-    rows = await ask_json(
+    system_prompt = (
         response
         + "Write a continuous film following the supplied creative brief and skill. "
         "Each scene object in order must contain index, title, "
@@ -608,9 +608,14 @@ async def write_beats(v, indexes):
         "Use 'speaker' for a loudspeaker. Keep a single source per scene when channels change). "
         "Also return characters (names actually visible), setting (place and story time, repeated verbatim until it changes), "
         "new_segment (boolean), transition_out (cut or dissolve). Continue the preceding beats. "
-        "Use exactly the supplied or newly registered character names.",
-        json.dumps(payload, ensure_ascii=False),
+        "Use exactly the supplied or newly registered character names."
     )
+    user_prompt = json.dumps(payload, ensure_ascii=False)
+    try:
+        rows = await ask_json(system_prompt, user_prompt)
+    except MuseChatUnavailable:
+        with muse_affinity_scope(uuid.uuid4().hex):
+            rows = await ask_json(system_prompt, user_prompt)
     cast = []
     if infer_cast:
         if not isinstance(rows, dict):
