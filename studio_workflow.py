@@ -1740,7 +1740,19 @@ async def color_comic_panel(video, scene, work, progress):
     progress(idx, "Tạo khung màu và đối chiếu trang phục")
     used_safe_fallback = False
     try:
-        await media.generate_keyframe_image(prompt, url, key, str(generated), video["aspect_ratio"], reference)
+        try:
+            await media.generate_keyframe_image(prompt, url, key, str(generated), video["aspect_ratio"], reference)
+        except Exception as first_err:
+            err_low = str(first_err).lower()
+            is_transient = any(
+                tok in err_low
+                for tok in ("quá thời gian chờ", "timeout", "chưa sẵn sàng", "đang có yêu cầu chạy", "mất kết nối")
+            )
+            if not is_transient:
+                raise
+            progress(idx, "Tab Muse chậm phản hồi — thử vẽ lại trên trình duyệt khác")
+            with muse_affinity_scope(uuid.uuid4().hex):
+                await media.generate_keyframe_image(prompt, url, key, str(generated), video["aspect_ratio"], reference)
     except Exception as first_err:
         err_low = str(first_err).lower()
         is_refusal = any(
