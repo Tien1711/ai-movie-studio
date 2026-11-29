@@ -237,12 +237,10 @@
     else await newConversation(prepareBy);
     const startingEditor = await waitFor(editor, prepareBy);
     if (!startingEditor) throw new Error('Mở tab Muse và kiểm tra phiên đăng nhập.');
-    const existingDraft = (startingEditor.value ?? startingEditor.textContent ?? '').trim();
-    if (main && existingDraft) {
-      const isStudioDraft = /^(Output ONLY raw valid JSON|Generate and attach an actual|Extract recurring characters|Return a JSON object|Write a continuous film|Tra loi dung 1 tu:|Say OK$)/i.test(existingDraft);
-      if (!isStudioDraft) {
-        throw new Error('Chat chính đang có tin nhắn nháp. Lưu hoặc xóa bản nháp để Studio tiếp tục.');
-      }
+    // Auto-clear any leftover draft (e.g. restored by Muse after STOP/timeout) so worker profiles never self-lock.
+    if ((startingEditor.value ?? startingEditor.textContent ?? '').trim()) {
+      try { fill(startingEditor, ''); } catch {}
+      await delay(150);
     }
     const isMuseBooting = () => {
       const text = (document.body?.innerText || '').toLowerCase();
@@ -250,7 +248,11 @@
     };
     if (isMuseBooting()) {
       liveStage = 'Chờ Muse khởi động xong...';
-      await waitFor(() => !isMuseBooting(), Math.min(deadline, Date.now() + 35000));
+      const booted = await waitFor(() => !isMuseBooting(), Math.min(deadline, Date.now() + 25000));
+      if (!booted) {
+        setTimeout(() => { try { location.reload(); } catch {} }, 400);
+        throw new Error('Muse đang khởi động quá lâu — đã tự tải lại tab để đánh thức.');
+      }
     }
     attach(files);
     if (files.length) await delay(800);
@@ -424,6 +426,11 @@
     if (visible(stopBtn)) {
       try { stopBtn.click(); } catch {}
       await delay(300);
+    }
+    // Self-heal: if Muse timed out without producing any media/reply (e.g. sleeping VM / dead socket),
+    // reload the tab in background so the next request lands on a fresh awake Muse session.
+    if (!trackedAnswers.length && !playerSource) {
+      setTimeout(() => { try { location.reload(); } catch {} }, 600);
     }
     return { timedOut: true, needsApproval: visible(document.querySelector(APPROVAL)) };
   }
