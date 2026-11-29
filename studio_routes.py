@@ -327,11 +327,14 @@ async def extract_refs(pid: str):
     )[:30000]
     try:
         rows = await wf.ask_json(
+            "Output ONLY raw valid JSON with no markdown code fences, no intro text, and no explanation. "
             "Extract recurring characters, settings and props directly from the story. "
-            "Return only a JSON array of at most 30 objects with kind (character/setting/prop), "
+            'Return a JSON object {"items": [...]} with at most 30 objects having kind (character/setting/prop), '
             "name and a concise consistent Vietnamese visual description.",
             sample,
         )
+        if isinstance(rows, dict) and isinstance(rows.get("items"), list):
+            rows = rows["items"]
         suggestions = [Reference.model_validate(x) for x in rows[:30]]
     except Exception as e:
         raise HTTPException(502, f"Muse chưa trả thư viện hợp lệ: {e}") from e

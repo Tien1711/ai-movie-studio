@@ -594,7 +594,7 @@ async def write_beats(v, indexes):
         "of face, hair, costume and stable identifying features) and scenes (array of requested scenes). "
         if infer_cast
         else "Output ONLY raw valid JSON with no markdown code fences, no intro text, and no explanation. "
-        "Return only a JSON array of requested scenes. "
+        'Return a JSON object with a single key "scenes" containing the array of requested scenes (e.g. {"scenes": [...]}). '
     )
     system_prompt = (
         response
