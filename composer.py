@@ -897,6 +897,52 @@ def check_video_has_audio(video_path: str) -> bool:
         return False
 
 
+_HW_H264_ENCODER: Optional[str] = None
+
+
+def _detect_hw_h264() -> str:
+    """Probe available hardware H.264 encoder once (NVENC -> Intel QSV -> CPU libx264)."""
+    global _HW_H264_ENCODER
+    if _HW_H264_ENCODER is not None:
+        return _HW_H264_ENCODER
+    if os.getenv("DISABLE_HW_ENCODE", "").strip().lower() in ("1", "true", "yes"):
+        _HW_H264_ENCODER = "libx264"
+        return _HW_H264_ENCODER
+    for candidate, extra in (
+        ("h264_nvenc", ["-preset", "p1", "-cq", "22"]),
+        ("h264_qsv", ["-preset", "veryfast", "-global_quality", "22"]),
+    ):
+        try:
+            probe = subprocess.run(
+                [
+                    FFMPEG, "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "color=c=black:s=128x128:d=0.1:r=30",
+                    "-c:v", candidate, *extra, "-pix_fmt", "yuv420p", "-f", "null", "-",
+                ],
+                capture_output=True,
+                timeout=8,
+            )
+            if probe.returncode == 0:
+                _HW_H264_ENCODER = candidate
+                return _HW_H264_ENCODER
+        except Exception:
+            continue
+    _HW_H264_ENCODER = "libx264"
+    return _HW_H264_ENCODER
+
+
+def _h264_encode_args(preset: str, crf: str, force_cpu: bool = False) -> List[str]:
+    enc = "libx264" if force_cpu else _detect_hw_h264()
+    if enc == "h264_qsv":
+        q = str(max(18, min(28, int(crf) + 2)))
+        qsv_preset = "veryfast" if preset in ("ultrafast", "superfast", "veryfast") else "fast"
+        return ["-c:v", "h264_qsv", "-preset", qsv_preset, "-global_quality", q]
+    if enc == "h264_nvenc":
+        q = str(max(18, min(28, int(crf) + 2)))
+        return ["-c:v", "h264_nvenc", "-preset", "p2", "-cq", q]
+    return ["-c:v", "libx264", "-preset", preset, "-crf", crf]
+
+
 def compose_scene_video(
     scene_video: str,
     scene_audio: Optional[str] = None,
@@ -1070,28 +1116,30 @@ def compose_scene_video(
                 "[speech_out][ambience]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95:level=false[audio]"
             )
             audio_mapping = ["-filter_complex", mix, "-map", "[audio]"]
-        # Có file lồng tiếng riêng (TTS voiceover / dialogue): ghép đè scene_audio vào video
-        cmd = [
-            FFMPEG, "-y",
-            *seek_args,
-            *loop_args, "-i", input_video,
-            "-i", scene_audio,
-            "-map", "0:v:0",
-            *audio_mapping,
-            "-vf", vf_str,
-            "-c:v", "libx264", "-preset", preset, "-crf", crf,
-            "-pix_fmt", "yuv420p",
-            "-threads", str(max(1, int(threads))),
-            "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
-            "-t", f"{dur:.3f}",
-            output,
-        ]
-    else:
+    def _build_cmd(force_cpu: bool = False) -> List[str]:
+        v_enc = _h264_encode_args(preset, crf, force_cpu=force_cpu)
+        if has_audio and scene_audio:
+            # Có file lồng tiếng riêng (TTS voiceover / dialogue): ghép đè scene_audio vào video
+            return [
+                FFMPEG, "-y",
+                *seek_args,
+                *loop_args, "-i", input_video,
+                "-i", scene_audio,
+                "-map", "0:v:0",
+                *audio_mapping,
+                "-vf", vf_str,
+                *v_enc,
+                "-pix_fmt", "yuv420p",
+                "-threads", str(max(1, int(threads))),
+                "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+                "-t", f"{dur:.3f}",
+                output,
+            ]
         # Chế độ không lồng tiếng (Dùng giọng & âm thanh gốc của AI):
         if check_video_has_audio(scene_video):
             native_level = "loudnorm=I=-18:TP=-1.5:LRA=11," if normalize_dialogue else ""
             nat_tempo = f"atempo={1.0 / stretch_factor:.4f}," if stretch_factor > 1.005 else ""
-            cmd = [
+            return [
                 FFMPEG, "-y",
                 *seek_args,
                 *loop_args, "-i", input_video,
@@ -1099,31 +1147,36 @@ def compose_scene_video(
                 "-map", "0:a:0",
                 "-af", f"{nat_tempo}{native_level}aresample=44100:async=1,aformat=sample_fmts=fltp:channel_layouts=stereo,apad",
                 "-vf", vf_str,
-                "-c:v", "libx264", "-preset", preset, "-crf", crf,
+                *v_enc,
                 "-pix_fmt", "yuv420p",
                 "-threads", str(max(1, int(threads))),
                 "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
                 "-t", f"{dur:.3f}",
                 output,
             ]
-        else:
-            cmd = [
-                FFMPEG, "-y",
-                *seek_args,
-                *loop_args, "-i", input_video,
-                "-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=r=44100:cl=stereo",
-                "-map", "0:v:0",
-                "-map", "1:a:0",
-                "-vf", vf_str,
-                "-c:v", "libx264", "-preset", preset, "-crf", crf,
-                "-pix_fmt", "yuv420p",
-                "-threads", str(max(1, int(threads))),
-                "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
-                "-t", f"{dur:.3f}",
-                output,
-            ]
+        return [
+            FFMPEG, "-y",
+            *seek_args,
+            *loop_args, "-i", input_video,
+            "-f", "lavfi", "-t", f"{dur:.3f}", "-i", "anullsrc=r=44100:cl=stereo",
+            "-map", "0:v:0",
+            "-map", "1:a:0",
+            "-vf", vf_str,
+            *v_enc,
+            "-pix_fmt", "yuv420p",
+            "-threads", str(max(1, int(threads))),
+            "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
+            "-t", f"{dur:.3f}",
+            output,
+        ]
+
     try:
-        _run(cmd, f"Ghép scene: {os.path.basename(output)}", timeout=300)
+        try:
+            _run(_build_cmd(force_cpu=False), f"Ghép scene: {os.path.basename(output)}", timeout=300)
+        except Exception:
+            if _detect_hw_h264() == "libx264":
+                raise
+            _run(_build_cmd(force_cpu=True), f"Ghép scene (CPU fallback): {os.path.basename(output)}", timeout=300)
     finally:
         if trimmed_video and os.path.exists(trimmed_video):
             try: os.remove(trimmed_video)
