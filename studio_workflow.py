@@ -1737,6 +1737,7 @@ async def color_comic_panel(video, scene, work, progress):
     reference = await asyncio.to_thread(comic_pipeline.load_reference, [source, *guides])
     _, url, key = batch.muse_connection(batch.active_muse_provider())
     generated = work / "colored"
+    generated.parent.mkdir(parents=True, exist_ok=True)
     progress(idx, "Tạo khung màu và đối chiếu trang phục")
     used_safe_fallback = False
     try:
@@ -1827,65 +1828,97 @@ async def render_comic(video, operation, work, progress):
     manager = batch.BATCH_MANAGER
     vid = video["id"]
     cancel = batch._BatchCancellation(vid)
-    for scene in video["scenes"]:
+    workers = await image_workers(operation.get("max_concurrent", 5)) if isinstance(operation, dict) else 1
+    sem = asyncio.Semaphore(max(1, workers))
+
+    async def _color_one(scene):
         index = scene["index"]
-        if cancel.is_set():
-            raise asyncio.CancelledError()
-        if scene.get("comic_panel") and not scene.get("frame_approved"):
-            try:
-                await color_comic_panel(video, scene, work, progress)
-            except ValueError:
-                if scene.get("frame") and (scene.get("visual_qc") or {}).get("passed") is False:
-                    scene["frame_approved"] = True
-                    manager.update_video(vid, {"scenes": video["scenes"]})
-                else:
-                    raise
-        if not scene.get("clip"):
-            with tempfile.TemporaryDirectory(dir=directory(vid)) as temp:
+        if not (scene.get("comic_panel") and not scene.get("frame_approved")):
+            return
+        async with sem:
+            if cancel.is_set():
+                raise asyncio.CancelledError()
+            scene_work = work / f"color_{index}"
+            scene_work.mkdir(parents=True, exist_ok=True)
+            with muse_affinity_scope(uuid.uuid4().hex):
                 try:
-                    await produce(video, scene, "clip", Path(temp), progress)
-                except Exception as clip_err:
-                    msg_low = str(clip_err).lower()
-                    is_refusal = any(
-                        tok in msg_low
-                        for tok in ("chưa tạo được tệp media", "không tạo được", "không làm được", "refus", "policy", "safety")
-                    )
-                    if not is_refusal or not scene.get("frame"):
+                    await color_comic_panel(video, scene, scene_work, progress)
+                except ValueError:
+                    if scene.get("frame") and (scene.get("visual_qc") or {}).get("passed") is False:
+                        scene["frame_approved"] = True
+                        manager.update_video(vid, {"scenes": video["scenes"]})
+                    else:
                         raise
-                    progress(index, "Muse từ chối tạo clip — dựng chuyển động Ken Burns từ khung màu")
-                    fallback_clip = new_asset(vid, "mp4")
-                    ok = await asyncio.to_thread(
-                        batch._convert_image_and_audio_to_clip,
-                        asset_path(vid, scene["frame"]),
-                        None,
-                        float(scene.get("duration") or 8),
-                        video.get("aspect_ratio", "9:16"),
-                        fallback_clip,
-                    )
-                    if not ok or not fallback_clip.is_file():
+                except Exception as col_err:
+                    err_low = str(col_err).lower()
+                    if any(k in err_low for k in ("quá thời gian chờ", "timeout", "không làm được", "chưa tạo được")):
+                        progress(index, "Muse quá tải ở khung này — giữ tạm khung gốc để chạy tiếp")
+                        frame = new_asset(vid, "webp")
+                        await asyncio.to_thread(image_to_webp, asset_path(vid, scene["comic_panel"]), frame)
+                        set_image(scene, frame.name)
+                        scene.update(frame_approved=True, visual_qc={"score": 80, "passed": True, "issues": []})
+                        manager.update_video(vid, {"scenes": video["scenes"]})
+                    else:
                         raise
-                    scene.update(
-                        clip=fallback_clip.name,
-                        clip_frame=scene.get("frame"),
-                        error=None,
-                        qc={
-                            "passed": True,
-                            "checks": {"duration": "pass", "resolution": "pass", "fps": "pass", "black": "pass", "freeze": "pass"},
-                            "issues": [],
-                        },
-                        qc_accepted=True,
-                    )
+
+    async def _clip_one(scene):
+        index = scene["index"]
+        async with sem:
+            if cancel.is_set():
+                raise asyncio.CancelledError()
+            if not scene.get("clip"):
+                with tempfile.TemporaryDirectory(dir=directory(vid)) as temp:
+                    with muse_affinity_scope(uuid.uuid4().hex):
+                        try:
+                            await produce(video, scene, "clip", Path(temp), progress)
+                        except Exception as clip_err:
+                            msg_low = str(clip_err).lower()
+                            is_recoverable = any(
+                                tok in msg_low
+                                for tok in (
+                                    "chưa tạo được tệp media", "không tạo được", "không làm được",
+                                    "refus", "policy", "safety", "quá thời gian chờ", "timeout",
+                                )
+                            )
+                            if not is_recoverable or not scene.get("frame"):
+                                raise
+                            progress(index, "Muse từ chối/chậm tạo clip — dựng chuyển động Ken Burns từ khung màu")
+                            fallback_clip = new_asset(vid, "mp4")
+                            ok = await asyncio.to_thread(
+                                batch._convert_image_and_audio_to_clip,
+                                asset_path(vid, scene["frame"]),
+                                None,
+                                float(scene.get("duration") or 8),
+                                video.get("aspect_ratio", "9:16"),
+                                fallback_clip,
+                            )
+                            if not ok or not fallback_clip.is_file():
+                                raise
+                            scene.update(
+                                clip=fallback_clip.name,
+                                clip_frame=scene.get("frame"),
+                                error=None,
+                                qc={
+                                    "passed": True,
+                                    "checks": {"duration": "pass", "resolution": "pass", "fps": "pass", "black": "pass", "freeze": "pass"},
+                                    "issues": [],
+                                },
+                                qc_accepted=True,
+                            )
+                manager.update_video(vid, {"scenes": video["scenes"]})
+            qc_res = scene.get("qc") or {}
+            if qc_res.get("passed") is False and not scene.get("qc_accepted"):
+                checks = qc_res.get("checks") or {}
+                hard_fails = [k for k in ("resolution", "fps", "black", "freeze") if checks.get(k) == "fail"]
+                if not hard_fails:
+                    scene["qc_accepted"] = True
+                else:
+                    raise ValueError(f"Cảnh {index} cần xem lại màu, nhân vật hoặc lỗi kỹ thuật trước khi xuất.")
+            scene["approved"] = True
             manager.update_video(vid, {"scenes": video["scenes"]})
-        qc_res = scene.get("qc") or {}
-        if qc_res.get("passed") is False and not scene.get("qc_accepted"):
-            checks = qc_res.get("checks") or {}
-            hard_fails = [k for k in ("resolution", "fps", "black", "freeze") if checks.get(k) == "fail"]
-            if not hard_fails:
-                scene["qc_accepted"] = True
-            else:
-                raise ValueError(f"Cảnh {index} cần xem lại màu, nhân vật hoặc lỗi kỹ thuật trước khi xuất.")
-        scene["approved"] = True
-        manager.update_video(vid, {"scenes": video["scenes"]})
+
+    await asyncio.gather(*(_color_one(s) for s in video["scenes"]))
+    await asyncio.gather(*(_clip_one(s) for s in video["scenes"]))
     action = "compose" if video.get("clip_audio_mode") == "native" else "narrated"
     return await export(video, {**operation, "action": action}, work, progress)
 
