@@ -636,12 +636,36 @@ async def write_beats(v, indexes):
                 or not description.strip()
             ):
                 raise ValueError("Hồ sơ nhân vật thiếu tên hoặc mô tả.")
+            _male_hint = f"{name} {description}".casefold()
+            _default_voice = (
+                "vi-VN-NamMinhNeural"
+                if any(
+                    kw in _male_hint
+                    for kw in (
+                        "tướng quân",
+                        "hoàng đế",
+                        "quốc vương",
+                        "nam ",
+                        "chàng ",
+                        "cậu ",
+                        "ông ",
+                        "lão ",
+                        "anh ",
+                        "bác ",
+                        "chú ",
+                        "đàn ông",
+                        "con trai",
+                    )
+                )
+                else (v.get("voice") or "vi-VN-HoaiMyNeural")
+            )
             cast.append(
                 {
                     "id": uuid.uuid4().hex,
                     "kind": "character",
                     "name": name.strip()[:100],
                     "description": description.strip()[:1500],
+                    "voice": _default_voice,
                     "auto_cast": True,
                 }
             )
