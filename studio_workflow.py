@@ -1876,7 +1876,22 @@ async def render_comic(video, operation, work, progress):
                 with tempfile.TemporaryDirectory(dir=directory(vid)) as temp:
                     with muse_affinity_scope(uuid.uuid4().hex):
                         try:
-                            await produce(video, scene, "clip", Path(temp), progress)
+                            try:
+                                await produce(video, scene, "clip", Path(temp), progress)
+                            except Exception as first_clip_err:
+                                first_low = str(first_clip_err).lower()
+                                is_tab_glitch = any(
+                                    tok in first_low
+                                    for tok in (
+                                        "tin nhắn nháp", "bản nháp", "đang có yêu cầu chạy",
+                                        "mất kết nối", "đổi cuộc trò chuyện", "chưa sẵn sàng",
+                                    )
+                                )
+                                if not is_tab_glitch:
+                                    raise
+                                progress(index, "Tab Muse bận/có nháp — thử tạo clip lại trên trình duyệt khác")
+                                with muse_affinity_scope(uuid.uuid4().hex):
+                                    await produce(video, scene, "clip", Path(temp), progress)
                         except Exception as clip_err:
                             msg_low = str(clip_err).lower()
                             is_recoverable = any(
@@ -1884,6 +1899,8 @@ async def render_comic(video, operation, work, progress):
                                 for tok in (
                                     "chưa tạo được tệp media", "không tạo được", "không làm được",
                                     "refus", "policy", "safety", "quá thời gian chờ", "timeout",
+                                    "tin nhắn nháp", "bản nháp", "đang có yêu cầu chạy",
+                                    "mất kết nối", "đổi cuộc trò chuyện", "chưa sẵn sàng",
                                 )
                             )
                             if not is_recoverable or not scene.get("frame"):
