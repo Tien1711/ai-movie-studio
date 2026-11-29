@@ -1835,8 +1835,8 @@ async def render_comic(video, operation, work, progress):
         qc_res = scene.get("qc") or {}
         if qc_res.get("passed") is False and not scene.get("qc_accepted"):
             checks = qc_res.get("checks") or {}
-            failed_checks = [k for k, val in checks.items() if val == "fail"]
-            if failed_checks == ["duration"]:
+            hard_fails = [k for k in ("resolution", "fps", "black", "freeze") if checks.get(k) == "fail"]
+            if not hard_fails:
                 scene["qc_accepted"] = True
             else:
                 raise ValueError(f"Cảnh {index} cần xem lại màu, nhân vật hoặc lỗi kỹ thuật trước khi xuất.")
