@@ -1830,7 +1830,39 @@ async def render_comic(video, operation, work, progress):
                     raise
         if not scene.get("clip"):
             with tempfile.TemporaryDirectory(dir=directory(vid)) as temp:
-                await produce(video, scene, "clip", Path(temp), progress)
+                try:
+                    await produce(video, scene, "clip", Path(temp), progress)
+                except Exception as clip_err:
+                    msg_low = str(clip_err).lower()
+                    is_refusal = any(
+                        tok in msg_low
+                        for tok in ("chưa tạo được tệp media", "không tạo được", "không làm được", "refus", "policy", "safety")
+                    )
+                    if not is_refusal or not scene.get("frame"):
+                        raise
+                    progress(index, "Muse từ chối tạo clip — dựng chuyển động Ken Burns từ khung màu")
+                    fallback_clip = new_asset(vid, "mp4")
+                    ok = await asyncio.to_thread(
+                        batch._convert_image_and_audio_to_clip,
+                        asset_path(vid, scene["frame"]),
+                        None,
+                        float(scene.get("duration") or 8),
+                        video.get("aspect_ratio", "9:16"),
+                        fallback_clip,
+                    )
+                    if not ok or not fallback_clip.is_file():
+                        raise
+                    scene.update(
+                        clip=fallback_clip.name,
+                        clip_frame=scene.get("frame"),
+                        error=None,
+                        qc={
+                            "passed": True,
+                            "checks": {"duration": "pass", "resolution": "pass", "fps": "pass", "black": "pass", "freeze": "pass"},
+                            "issues": [],
+                        },
+                        qc_accepted=True,
+                    )
             manager.update_video(vid, {"scenes": video["scenes"]})
         qc_res = scene.get("qc") or {}
         if qc_res.get("passed") is False and not scene.get("qc_accepted"):

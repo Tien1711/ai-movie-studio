@@ -340,4 +340,42 @@ def test_render_comic_skips_blocking_color_review_halt(tmp_path, monkeypatch):
     assert scene["approved"] is True
 
 
+def test_render_comic_falls_back_to_ken_burns_on_clip_refusal(tmp_path, monkeypatch):
+    vid = "bv_87654323"
+    monkeypatch.setattr(wf.batch, "BATCH_DIR", tmp_path)
+    (tmp_path / vid).mkdir()
+    frame_file = wf.new_asset(vid, "webp")
+    Image.new("RGB", (80, 120), "blue").save(frame_file)
+    scene = {
+        "index": 14,
+        "comic_panel": frame_file.name,
+        "frame": frame_file.name,
+        "frame_approved": True,
+        "prompt": "Cận cảnh Loki.",
+        "duration": 8,
+    }
+    video = {
+        "id": vid, "title": "Test", "aspect_ratio": "9:16", "voice": "Narrator",
+        "cast": [], "comic_settings": {}, "comic_pages": ["p1"], "comic_pages_done": 1,
+        "scenes": [scene],
+    }
+    monkeypatch.setattr(wf.batch, "BATCH_MANAGER", SimpleNamespace(update_video=lambda *_: True))
+    monkeypatch.setattr(
+        wf,
+        "produce",
+        AsyncMock(side_effect=RuntimeError("[Cảnh 14] Muse2API báo thất bại: Muse chưa tạo được tệp media (không tạo được)")),
+    )
+
+    def fake_ken_burns(img_path, audio_path, duration, aspect_ratio, out_clip_path):
+        out_clip_path.write_bytes(b"fake-mp4")
+        return True
+
+    monkeypatch.setattr(wf.batch, "_convert_image_and_audio_to_clip", fake_ken_burns)
+    monkeypatch.setattr(wf, "export", AsyncMock(return_value={"ok": True}))
+
+    assert asyncio.run(wf.render_comic(video, {}, tmp_path, lambda *_: None)) == {"ok": True}
+    assert scene["clip"].endswith(".mp4")
+    assert scene["approved"] is True
+
+
 
