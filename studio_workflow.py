@@ -851,6 +851,10 @@ async def draw_cast(v, progress):
                             "tải lại lượt chat",
                             "ô chat muse",
                             "chưa xác nhận đã gửi",
+                            "tin nhắn nháp",
+                            "quá thời gian chờ",
+                            "đang có yêu cầu chạy",
+                            "mất kết nối",
                         )
                     )
                     retry_prompt = primary_prompt if transient_dom else fallback_prompt
@@ -863,9 +867,10 @@ async def draw_cast(v, progress):
                         )
                         + character["name"],
                     )
-                    await media.generate_keyframe_image(
-                        retry_prompt, base, key, str(source), "1:1"
-                    )
+                    with muse_affinity_scope(uuid.uuid4().hex):
+                        await media.generate_keyframe_image(
+                            retry_prompt, base, key, str(source), "1:1"
+                        )
                 await asyncio.to_thread(image_to_webp, source, dest)
             character["avatar"] = "/api/uploads/" + dest.name
             batch.BATCH_MANAGER.update_video(v["id"], {"cast": v["cast"]})

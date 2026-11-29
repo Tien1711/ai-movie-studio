@@ -29,11 +29,12 @@ async function wakeTab(tabId, { focusWindow = false } = {}) {
   // Luôn kích hoạt tab Muse bên trong cửa sổ của chính nó & khóa chống ngủ đông,
   // KHÔNG tự bật cửa sổ lên đè màn hình làm việc của người dùng trừ khi user chủ động bấm Mở tab Muse.
   await chrome.tabs.update(tab.id, { active: true, autoDiscardable: false }).catch(() => {});
-  if (focusWindow) {
-    const win = await chrome.windows.get(tab.windowId).catch(() => null);
-    if (win) {
-      const update = win.state === 'minimized' ? { state: 'normal', focused: true } : { focused: true };
-      await chrome.windows.update(win.id, update).catch(() => {});
+  const win = await chrome.windows.get(tab.windowId).catch(() => null);
+  if (win) {
+    if (win.state === 'minimized') {
+      await chrome.windows.update(win.id, { state: 'normal', focused: focusWindow }).catch(() => {});
+    } else if (focusWindow) {
+      await chrome.windows.update(win.id, { focused: true }).catch(() => {});
     }
   }
 }
