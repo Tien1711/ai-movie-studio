@@ -982,7 +982,9 @@ async def produce(v, s, action, work, progress):
         identities = "\n".join(
             f"{c['name']}: {media.character_block_of(c)}" for c in cast
         )
-        prompt = f"Cinematic film scene stillframe. {s['prompt']}\n{identities}\n{style}\n{s.get('setting', '')}\n{guide}"
+        setting_txt = (s.get("setting") or "").strip()
+        setting_lead = f"Setting & lighting continuity: {setting_txt}. " if setting_txt else ""
+        prompt = f"Cinematic film scene stillframe. {setting_lead}{s['prompt']}\n{identities}\n{style}\n{setting_txt}\n{guide}"
         _, base, key = batch.muse_connection(batch.active_muse_provider())
         try:
             await media.generate_keyframe_image(
@@ -998,12 +1000,13 @@ async def produce(v, s, action, work, progress):
                 for c in cast
             )
             prompt = (
-                f"Cinematic wide-medium storytelling frame. {safe_action}\n"
-                f"{safe_identities}\n{style}\n{s.get('setting', '')}\n{guide}"
+                f"Cinematic wide-medium storytelling frame. {setting_lead}{safe_action}\n"
+                f"{safe_identities}\n{style}\n{setting_txt}\n{guide}"
             )
-            await media.generate_keyframe_image(
-                prompt, base, key, str(work / "generated"), v["aspect_ratio"], ref
-            )
+            with muse_affinity_scope(uuid.uuid4().hex):
+                await media.generate_keyframe_image(
+                    prompt, base, key, str(work / "generated"), v["aspect_ratio"], ref
+                )
         dest = new_asset(vid, "webp")
         image_to_webp(work / "generated", dest)
         visual_report = None
@@ -1531,16 +1534,25 @@ async def image_workers(max_concurrent=12):
         return 1
 
 
-async def produce_images(video, indexes, progress):
+async def produce_images(video, indexes, progress, max_workers=None, on_done=None):
+    workers = max(1, int(max_workers or len(indexes) or 1))
+    sem = asyncio.Semaphore(workers)
+
     async def draw(index):
-        scene = selected_scene(video, index)
-        try:
-            with tempfile.TemporaryDirectory(dir=directory(video["id"])) as tmp:
-                await produce(video, scene, "image", Path(tmp), progress)
-        except Exception as error:  # noqa: BLE001 — retain success for other images
-            scene["error"] = str(error)
-            return f"Cảnh {index}: {error}"
-        return None
+        async with sem:
+            if batch._BatchCancellation(video["id"]).is_set():
+                return None
+            scene = selected_scene(video, index)
+            err = None
+            try:
+                with tempfile.TemporaryDirectory(dir=directory(video["id"])) as tmp:
+                    await produce(video, scene, "image", Path(tmp), progress)
+            except Exception as error:  # noqa: BLE001 — retain success for other images
+                scene["error"] = str(error)
+                err = f"Cảnh {index}: {error}"
+            if on_done:
+                on_done(index, err)
+            return err
 
     results = await asyncio.gather(*(draw(index) for index in indexes))
     return [error for error in results if error]
@@ -2251,6 +2263,60 @@ def run(video):
                 op["errors"].extend(
                     asyncio.run(
                         produce_clip_segments(video, segments, clip_workers, progress)
+                    )
+                )
+                op["pending"] = []
+                op["active"] = []
+                manager.update_video(
+                    vid,
+                    {
+                        **INVALID_FINAL,
+                        "operation": op,
+                        "cast": video.get("cast", []),
+                        "scenes": video["scenes"],
+                    },
+                )
+        if op["action"] == "image" and op["pending"]:
+            img_workers = asyncio.run(image_workers(op.get("max_concurrent", 12)))
+            if img_workers > 1 and len(op["pending"]) > 1:
+                total_imgs = len(op["pending"])
+                done_imgs = 0
+                op["active"] = list(op["pending"])
+                if not manager.update_video(
+                    vid,
+                    {
+                        "operation": op,
+                        "current_step": f"Đang vẽ song song {total_imgs} ảnh ({img_workers} luồng liên tục)",
+                    },
+                ):
+                    return
+
+                def _on_image_done(done_idx, _err):
+                    nonlocal done_imgs
+                    done_imgs += 1
+                    if done_idx in op["pending"]:
+                        op["pending"].remove(done_idx)
+                    if done_idx in op["active"]:
+                        op["active"].remove(done_idx)
+                    manager.update_video(
+                        vid,
+                        {
+                            **INVALID_FINAL,
+                            "operation": op,
+                            "scenes": video["scenes"],
+                            "current_step": f"Đã vẽ {done_imgs}/{total_imgs} ảnh ({img_workers} luồng liên tục)",
+                        },
+                    )
+
+                op["errors"].extend(
+                    asyncio.run(
+                        produce_images(
+                            video,
+                            list(op["pending"]),
+                            progress,
+                            max_workers=img_workers,
+                            on_done=_on_image_done,
+                        )
                     )
                 )
                 op["pending"] = []
