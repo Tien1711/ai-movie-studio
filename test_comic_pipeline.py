@@ -259,3 +259,38 @@ def test_plain_text_tagged_vision_blocks_avoid_json_and_parse_cleanly():
         },
     ]
 
+
+def test_color_comic_panel_softens_and_recovers_on_muse_refusal(tmp_path, monkeypatch):
+    vid = "bv_87654321"
+    monkeypatch.setattr(wf.batch, "BATCH_DIR", tmp_path)
+    (tmp_path / vid).mkdir()
+    panel_file = wf.new_asset(vid, "webp")
+    Image.new("RGB", (80, 120), "gray").save(panel_file)
+    scene = {
+        "index": 2,
+        "comic_panel": panel_file.name,
+        "comic_source_color": False,
+        "prompt": "Cận cảnh một cánh tay đang bốc cháy giơ lên trong khung hẹp.",
+        "setting": "Rừng đêm",
+        "characters": [],
+    }
+    video = {"id": vid, "aspect_ratio": "9:16", "cast": [], "comic_settings": {}, "scenes": [scene]}
+    monkeypatch.setattr(wf.batch, "muse_connection", lambda _: ("browser", "http://muse.test", "test-key"))
+    monkeypatch.setattr(wf.batch, "BATCH_MANAGER", SimpleNamespace(update_video=lambda *_: True))
+
+    calls = []
+
+    async def fake_gen(prompt, url, key, output, aspect, reference):
+        calls.append((prompt, reference is not None))
+        if len(calls) <= 2:
+            raise RuntimeError("Lỗi sinh ảnh keyframe: Muse chưa tạo được tệp media (Mình không làm được ảnh này.)")
+        Image.new("RGB", (80, 120), "orange").save(output, format="PNG")
+
+    monkeypatch.setattr(wf.media, "generate_keyframe_image", fake_gen)
+    asyncio.run(wf.color_comic_panel(video, scene, tmp_path, lambda *_: None))
+    assert len(calls) == 3
+    assert "tỏa hào quang năng lượng vàng rực" in calls[1][0]
+    assert calls[2][1] is False  # fell back to text-only safe manga keyframe when raw crop was refused
+    assert scene["frame_approved"] is True
+
+
