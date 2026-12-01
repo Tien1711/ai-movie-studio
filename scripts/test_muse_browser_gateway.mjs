@@ -485,3 +485,136 @@ test('pool mode answers 503 right away when no paired profile is ready', async (
     assert.equal((await request('/v1/chat/completions', { messages: [{ role: 'user', content: 'Hi' }] })).status, 503);
   });
 });
+
+test('hung online profiles receive wake_reload on request and recover without 503', async () => {
+  const profiles = new ChromeProfiles(undefined, undefined, {
+    notReadyRecoverMs: 5000,
+    recoverCooldownMs: 5000,
+    wakeWindowMs: 5000,
+  });
+  await withGateway(new FakeBrowser(), async (request, base) => {
+    const call = (path, method, data, token) => fetch(base + path, {
+      method,
+      headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+      body: data === undefined ? undefined : JSON.stringify(data),
+    });
+    const pairOne = async (name, tab) => {
+      const { code } = await (await request('/admin/chrome-profiles/pair', {})).json();
+      const { id, token } = await (await call('/extension/pair', 'POST', { code, name })).json();
+      return { id, token, tab };
+    };
+    const p1 = await pairOne('Hung 1', 'c1e5c195-4465-45b4-a739-085d55d73576');
+    const p2 = await pairOne('Hung 2', 'd2e5c195-4465-45b4-a739-085d55d73576');
+
+    const firstPoll = await (await call('/extension/poll', 'POST', { tab: p1.tab, ready: false, protocol: 2 }, p1.token)).json();
+    assert.equal(firstPoll.recover, undefined);
+    await call('/extension/poll', 'POST', { tab: p2.tab, ready: false, protocol: 2 }, p2.token);
+
+    const chatPromise = request('/v1/chat/completions', { messages: [{ role: 'user', content: 'Wake up!' }] });
+    await new Promise(resolve => setTimeout(resolve, 25));
+
+    const wakePoll1 = await (await call('/extension/poll', 'POST', { tab: p1.tab, ready: false, protocol: 2 }, p1.token)).json();
+    assert.equal(wakePoll1.recover, 'wake_reload');
+    const cooldownPoll1 = await (await call('/extension/poll', 'POST', { tab: p1.tab, ready: false, protocol: 2 }, p1.token)).json();
+    assert.equal(cooldownPoll1.recover, undefined, 'cooldown prevents reload spam');
+
+    await call('/extension/poll', 'POST', { tab: p1.tab, ready: true, protocol: 2 }, p1.token);
+    let command = null;
+    for (let i = 0; i < 40 && !command; i++) {
+      command = (await (await call('/extension/poll', 'POST', { tab: p1.tab, ready: true, protocol: 2 }, p1.token)).json()).command;
+      if (!command) await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.ok(command, 'recovered profile receives queued chat command');
+    await call('/extension/result', 'POST', { id: command.id, tab: p1.tab, reply: '{"ok": true}' }, p1.token);
+
+    const chatRes = await chatPromise;
+    assert.equal(chatRes.status, 200);
+    assert.equal((await chatRes.json()).choices[0].message.content, '{"ok": true}');
+  }, { profiles, wakeWaitMs: 3000 });
+});
+
+test('partial pool serves immediately on ready profile and proactively wakes hung profile', async () => {
+  const profiles = new ChromeProfiles(undefined, undefined, {
+    notReadyRecoverMs: 5000,
+    recoverCooldownMs: 5000,
+    wakeWindowMs: 5000,
+  });
+  await withGateway(new FakeBrowser(), async (request, base) => {
+    const { accounts, call, finish } = await pairProfiles(request, base, 2);
+    await call('/extension/poll', 'POST', { tab: accounts[1].tab, ready: false, protocol: 2 }, accounts[1].token);
+
+    const created = await request('/v1/images/tasks', { prompt: 'Partial pool shot' });
+    assert.equal(created.status, 202);
+    const task = await created.json();
+
+    const hungPoll = await (await call('/extension/poll', 'POST', { tab: accounts[1].tab, ready: false, protocol: 2 }, accounts[1].token)).json();
+    assert.equal(hungPoll.recover, 'wake_reload');
+
+    const wakeResp = await request('/admin/chrome-profiles/wake', {});
+    assert.equal(wakeResp.status, 200);
+    assert.equal((await wakeResp.json()).woke, true);
+
+    const readyCmd = (await (await call('/extension/poll', 'POST', { tab: accounts[0].tab, ready: true, protocol: 2 }, accounts[0].token)).json()).command;
+    assert.ok(readyCmd);
+    await finish(accounts[0], readyCmd, 'https://muse.ai/files/pool/partial.png');
+    assert.equal((await waitTask(request, '/v1/images/tasks/' + task.id)).status, 'completed');
+  }, { profiles });
+});
+
+test('stale leased job aborts cleanly after staleLeaseMs and triggers recovery wake', async () => {
+  const profiles = new ChromeProfiles(undefined, undefined, {
+    notReadyRecoverMs: 10,
+    recoverCooldownMs: 10,
+    wakeWindowMs: 5000,
+    staleLeaseMs: 90,
+  });
+  await withGateway(new FakeBrowser(), async (request, base) => {
+    const { accounts, nextCommand, call } = await pairProfiles(request, base, 2);
+    const created = await request('/v1/images/tasks', { prompt: 'Freeze mid-job', affinity: 'freeze' });
+    assert.equal(created.status, 202);
+    const task = await created.json();
+
+    const cmds = await Promise.all(accounts.map(a => nextCommand(a, 15)));
+    const idx = cmds.findIndex(Boolean);
+    assert.notEqual(idx, -1);
+    const stalled = accounts[idx];
+
+    const finalTask = await waitTask(request, '/v1/images/tasks/' + task.id);
+    assert.equal(finalTask.status, 'failed');
+    assert.match(finalTask.error, /Tab Muse bị treo hoặc mất kết nối/);
+
+    const wakeCheck = await (await call('/extension/poll', 'POST', { tab: stalled.tab, ready: false, protocol: 2 }, stalled.token)).json();
+    assert.equal(wakeCheck.recover, 'wake_reload');
+  }, { profiles });
+});
+
+test('async submit queues when all online profiles are hung and runs once a tab wakes ready', async () => {
+  const profiles = new ChromeProfiles(undefined, undefined, {
+    notReadyRecoverMs: 5000,
+    recoverCooldownMs: 5000,
+    wakeWindowMs: 5000,
+  });
+  await withGateway(new FakeBrowser(), async (request, base) => {
+    const { accounts, call, finish } = await pairProfiles(request, base, 2);
+    for (const acc of accounts) {
+      await call('/extension/poll', 'POST', { tab: acc.tab, ready: false, protocol: 2 }, acc.token);
+    }
+    const created = await request('/v1/videos', { prompt: 'Recovering async clip' });
+    assert.equal(created.status, 202);
+    const task = await created.json();
+    assert.equal(task.status, 'queued');
+
+    const recoverPoll = await (await call('/extension/poll', 'POST', { tab: accounts[0].tab, ready: false, protocol: 2 }, accounts[0].token)).json();
+    assert.equal(recoverPoll.recover, 'wake_reload');
+
+    await call('/extension/poll', 'POST', { tab: accounts[0].tab, ready: true, protocol: 2 }, accounts[0].token);
+    let command = null;
+    for (let i = 0; i < 40 && !command; i++) {
+      command = (await (await call('/extension/poll', 'POST', { tab: accounts[0].tab, ready: true, protocol: 2 }, accounts[0].token)).json()).command;
+      if (!command) await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.ok(command, 'recovered tab receives queued async video job');
+    await finish(accounts[0], command, 'https://muse.ai/files/pool/recovered.mp4');
+    assert.equal((await waitTask(request, '/v1/videos/' + task.id)).status, 'completed');
+  }, { profiles, wakeWaitMs: 3000 });
+});

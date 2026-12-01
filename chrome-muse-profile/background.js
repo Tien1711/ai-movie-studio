@@ -1,5 +1,10 @@
 const MUSE_ORIGIN = 'https://muse.ai';
+const WATCHDOG_ALARM = 'muse-profile-watchdog';
+const RELOAD_COOLDOWN_MS = 25000;
+const STALE_CONTENT_POLL_MS = 25000;
+const HARD_RELOAD_STALE_MS = 45000;
 const storageReady = chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' });
+let watchdogBusy = false;
 
 async function gateway(port, path, body, token) {
   const response = await fetch('http://127.0.0.1:' + port + path, {
@@ -39,6 +44,82 @@ async function wakeTab(tabId, { focusWindow = false } = {}) {
   }
 }
 
+async function reloadTabWithCooldown(tabId) {
+  if (!Number.isInteger(tabId)) return false;
+  const { lastReloadAt = 0 } = await chrome.storage.session.get('lastReloadAt');
+  if (Date.now() - lastReloadAt < RELOAD_COOLDOWN_MS) return false;
+  await chrome.storage.session.set({ lastReloadAt: Date.now() });
+  await wakeTab(tabId);
+  await chrome.tabs.reload(tabId).catch(() => {});
+  return true;
+}
+
+async function findMuseTab(museTabId) {
+  if (Number.isInteger(museTabId)) {
+    const tracked = await chrome.tabs.get(museTabId).catch(() => null);
+    if (tracked?.url?.startsWith(MUSE_ORIGIN + '/')) return tracked;
+  }
+  const tabs = await chrome.tabs.query({ url: MUSE_ORIGIN + '/*' }).catch(() => []);
+  const target = tabs.find(tab => tab.active && !tab.discarded) || tabs.find(tab => !tab.discarded) || tabs[0] || null;
+  if (target?.id) {
+    await chrome.storage.session.set({ museTabId: target.id });
+    await preventDiscard(target.id);
+  }
+  return target;
+}
+
+function ensureWatchdogAlarm() {
+  try {
+    chrome.alarms.create(WATCHDOG_ALARM, { periodInMinutes: 0.5 });
+  } catch {}
+}
+
+async function watchdogTick() {
+  if (watchdogBusy) return;
+  watchdogBusy = true;
+  try {
+    await storageReady;
+    const { link } = await chrome.storage.local.get('link');
+    if (!link) return;
+    const session = await chrome.storage.session.get(['museTabId', 'lastContentPollAt', 'bgTabId']);
+    const tab = await findMuseTab(session.museTabId);
+    if (!tab) {
+      const created = await chrome.tabs.create({ url: MUSE_ORIGIN + '/', active: true }).catch(() => null);
+      if (created?.id) {
+        await chrome.storage.session.set({ museTabId: created.id, lastContentPollAt: Date.now() });
+        await wakeTab(created.id);
+      }
+      return;
+    }
+    await preventDiscard(tab.id);
+    if (tab.discarded) {
+      await reloadTabWithCooldown(tab.id);
+      return;
+    }
+    const staleMs = session.lastContentPollAt ? (Date.now() - session.lastContentPollAt) : (STALE_CONTENT_POLL_MS + 1);
+    if (staleMs > STALE_CONTENT_POLL_MS) {
+      let bgTabId = session.bgTabId;
+      if (!bgTabId) {
+        bgTabId = crypto.randomUUID();
+        await chrome.storage.session.set({ bgTabId });
+      }
+      const pollRes = await gateway(link.port, '/extension/poll', {
+        tab: bgTabId,
+        ready: false,
+        protocol: 2,
+        mainChat: true,
+        stage: 'Watchdog đánh thức tab Muse',
+      }, link.token).catch(() => null);
+      await wakeTab(tab.id);
+      if (pollRes?.recover === 'wake_reload' || staleMs > HARD_RELOAD_STALE_MS) {
+        await reloadTabWithCooldown(tab.id);
+      }
+    }
+  } finally {
+    watchdogBusy = false;
+  }
+}
+
 async function openMuse() {
   const { museTabId } = await chrome.storage.session.get('museTabId');
   if (Number.isInteger(museTabId)) {
@@ -64,6 +145,7 @@ async function handle(message, sender) {
       if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Cổng gateway không hợp lệ.');
       const { token } = await gateway(port, '/extension/pair', { code, name });
       await chrome.storage.local.set({ link: { port, token, name } });
+      ensureWatchdogAlarm();
       return;
     }
     throw new Error('Thao tác extension không hợp lệ.');
@@ -77,12 +159,16 @@ async function handle(message, sender) {
     await new Promise(resolve => setTimeout(resolve, ms));
     return { slept: ms };
   }
-  let { museTabId } = await chrome.storage.session.get('museTabId');
+  const session = await chrome.storage.session.get(['museTabId', 'lastContentPollAt']);
+  let museTabId = session.museTabId;
   if (link && sender.tab && sender.frameId === 0 && sender.url?.startsWith(MUSE_ORIGIN + '/')) {
     const tracked = Number.isInteger(museTabId)
       ? await chrome.tabs.get(museTabId).catch(() => null)
       : null;
-    if (!tracked?.url?.startsWith(MUSE_ORIGIN + '/')) {
+    const trackedStale = tracked && message.type === 'poll' && message.ready === true
+      && sender.tab.id !== tracked.id
+      && Date.now() - (session.lastContentPollAt || 0) > 30000;
+    if (!tracked?.url?.startsWith(MUSE_ORIGIN + '/') || tracked.discarded || trackedStale) {
       museTabId = sender.tab.id;
       await chrome.storage.session.set({ museTabId });
       await preventDiscard(museTabId);
@@ -93,6 +179,8 @@ async function handle(message, sender) {
     return { enabled: false };
   }
   if (message.type === 'poll') {
+    await chrome.storage.session.set({ lastContentPollAt: Date.now() });
+    await preventDiscard(sender.tab.id);
     const result = await gateway(link.port, '/extension/poll', {
       tab: message.tab, ready: message.ready === true,
       protocol: message.protocol, needsApproval: message.needsApproval === true,
@@ -101,6 +189,11 @@ async function handle(message, sender) {
     }, link.token);
     if (result?.command) {
       await wakeTab(sender.tab.id);
+    } else if (result?.recover === 'wake_reload') {
+      await wakeTab(sender.tab.id);
+      if (message.ready !== true) {
+        await reloadTabWithCooldown(sender.tab.id);
+      }
     }
     return { enabled: true, ...result };
   }
@@ -113,7 +206,19 @@ async function handle(message, sender) {
   throw new Error('Thao tác tab Muse không hợp lệ.');
 }
 
+chrome.alarms.onAlarm.addListener(alarm => {
+  if (alarm?.name === WATCHDOG_ALARM) {
+    void watchdogTick();
+  }
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  ensureWatchdogAlarm();
+  void watchdogTick();
+});
+
 chrome.runtime.onInstalled.addListener(async () => {
+  ensureWatchdogAlarm();
   await storageReady;
   const { link } = await chrome.storage.local.get('link');
   if (!link) return;
@@ -131,3 +236,5 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     .catch(error => respond({ ok: false, error: error.message }));
   return true;
 });
+
+ensureWatchdogAlarm();

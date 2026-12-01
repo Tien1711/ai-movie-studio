@@ -1,10 +1,10 @@
 {
   "manifest_version": 3,
   "name": "AI Movie Studio – Muse Profile",
-  "version": "1.5.10",
+  "version": "1.5.11",
   "description": "Connect a Muse tab from this Chrome profile to AI Movie Studio.",
   "minimum_chrome_version": "120",
-  "permissions": ["storage"],
+  "permissions": ["storage", "alarms"],
   "host_permissions": ["http://127.0.0.1/*", "https://muse.ai/*"],
   "background": { "service_worker": "background.js" },
   "action": { "default_popup": "popup.html" },

@@ -456,23 +456,41 @@
       .catch(() => null);
   }
 
+  const RELOAD_ERRORS = new Set([
+    'Tab Muse đang có yêu cầu chạy.',
+    'Chat chính của Muse chưa sẵn sàng.',
+    'Chat chính đang có yêu cầu chạy.',
+    'Ô chat Muse đã thay đổi. Hãy thử lại.',
+    'Mở tab Muse và kiểm tra phiên đăng nhập.',
+  ]);
+
   async function loop() {
     while (true) {
       const response = await poll();
       const command = response?.data?.command;
       if (!command) {
-        await delay(response?.data?.enabled ? 800 : 10000);
+        await delay(response?.data?.enabled ? 800 : response ? 4000 : 1500);
         continue;
       }
-      const heartbeat = setInterval(() => { void poll(); }, 4000);
+      let activeRun = true;
+      const heartbeat = (async () => {
+        while (activeRun) {
+          await delay(4000);
+          if (!activeRun) break;
+          void poll();
+        }
+      })();
       let result;
+      let shouldReload = false;
       try {
         result = await run(command);
       } catch (error) {
         result = { error: error.message };
+        shouldReload = RELOAD_ERRORS.has(error.message);
       } finally {
+        activeRun = false;
         liveStage = '';
-        clearInterval(heartbeat);
+        await heartbeat.catch(() => {});
       }
       for (let attempt = 0; attempt < 3; attempt++) {
         const sent = await chrome.runtime.sendMessage({
@@ -480,6 +498,9 @@
         }).catch(() => null);
         if (sent?.ok) break;
         await delay(500);
+      }
+      if (shouldReload) {
+        setTimeout(() => { try { location.reload(); } catch {} }, 600);
       }
     }
   }

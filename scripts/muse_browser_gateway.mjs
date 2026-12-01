@@ -200,7 +200,7 @@ async function generate(driver, prompt, files, kind, mediaFiles, { chatTimeoutMs
     : 'Muse chưa trả về tệp media của yêu cầu này.');
 }
 
-export function createGateway(driver, key, { profiles = new ChromeProfiles(), openSeparate = () => {} } = {}) {
+export function createGateway(driver, key, { profiles = new ChromeProfiles(), openSeparate = () => {}, wakeWaitMs = 20_000 } = {}) {
   if (!key) throw new Error('Đặt MUSE_BROWSER_KEY trước khi khởi động gateway Browser.');
   const tasks = new Map();
   const queue = [];
@@ -210,6 +210,43 @@ export function createGateway(driver, key, { profiles = new ChromeProfiles(), op
   const lanes = new Set();
   const isBusy = () => lanes.size > 0;
   const POOL_EMPTY = 'Mở tab Muse trong ít nhất một profile Chrome đã ghép nối.';
+  let wakeDrainPromise = null;
+
+  function ensureWakeThenDrain() {
+    if (!profiles.pool || !queue.length) return;
+    if (profiles.readyProfiles().length) {
+      drain();
+      return;
+    }
+    if (!profiles.onlineProfiles().length) {
+      for (const item of queue.splice(0)) item.fail(new RequestError(503, POOL_EMPTY));
+      return;
+    }
+    profiles.requestWake();
+    if (!wakeDrainPromise) {
+      wakeDrainPromise = profiles.waitForReady(wakeWaitMs).then(recovered => {
+        wakeDrainPromise = null;
+        if (recovered || profiles.readyProfiles().length) {
+          drain();
+          return;
+        }
+        for (const item of queue.splice(0)) {
+          item.fail(new RequestError(503, POOL_EMPTY));
+        }
+      });
+    }
+  }
+
+  async function ensureAvailableProfile() {
+    if (profiles.pool && !profiles.readyProfiles().length) {
+      if (!profiles.onlineProfiles().length) throw new RequestError(503, POOL_EMPTY);
+      const recovered = await profiles.waitForReady(wakeWaitMs);
+      if (!recovered) throw new RequestError(503, POOL_EMPTY);
+    } else if (!profiles.pool && profiles.saved.selected) {
+      const state = profiles.readiness(profiles.saved.selected);
+      if (!state.ready && state.online) await profiles.waitForReady(wakeWaitMs);
+    }
+  }
 
   function lease(affinity) {
     if (profiles.pool) {
@@ -225,7 +262,11 @@ export function createGateway(driver, key, { profiles = new ChromeProfiles(), op
   // Track every browser operation, including the reply read, on the lane that owns it.
   function drain() {
     if (profiles.pool && queue.length && !profiles.readyProfiles().length) {
-      for (const item of queue.splice(0)) item.fail(new RequestError(503, POOL_EMPTY));
+      if (!profiles.onlineProfiles().length) {
+        for (const item of queue.splice(0)) item.fail(new RequestError(503, POOL_EMPTY));
+      } else {
+        ensureWakeThenDrain();
+      }
       return;
     }
     for (let index = 0; index < queue.length;) {
@@ -246,8 +287,14 @@ export function createGateway(driver, key, { profiles = new ChromeProfiles(), op
 
   function schedule(run, { affinity, priority = false } = {}) {
     const pool = profiles.pool;
-    if (pool && !profiles.readyProfiles().length) throw new RequestError(503, POOL_EMPTY);
-    const limit = pool ? POOL_PENDING_BASE + profiles.readyProfiles().length * POOL_PENDING_PER_PROFILE : MAX_PENDING;
+    if (pool) {
+      const readyCount = profiles.readyProfiles().length;
+      const onlineCount = profiles.onlineProfiles().length;
+      if (readyCount < onlineCount) profiles.requestWake();
+      if (!readyCount && !onlineCount) throw new RequestError(503, POOL_EMPTY);
+    }
+    const baseCount = pool ? Math.max(profiles.readyProfiles().length, profiles.onlineProfiles().length) : 0;
+    const limit = pool ? POOL_PENDING_BASE + baseCount * POOL_PENDING_PER_PROFILE : MAX_PENDING;
     if (queue.length >= limit) throw new RequestError(429, 'Hàng đợi Muse Browser đã đầy.');
     return new Promise((fulfill, fail) => {
       const item = { run, fulfill, fail, affinity };
@@ -276,7 +323,13 @@ export function createGateway(driver, key, { profiles = new ChromeProfiles(), op
       } finally {
         task.finished = Date.now();
       }
-    }, { affinity: affinityOf(data) });
+    }, { affinity: affinityOf(data) }).catch(error => {
+      if (task.status === 'queued') {
+        task.status = 'failed';
+        task.error = error instanceof RequestError ? error.message : 'Lỗi kết nối trình duyệt Muse.';
+        task.finished = Date.now();
+      }
+    });
     tasks.set(id, task);
     for (const [taskId, old] of tasks) {
       if (old.finished && (Date.now() - old.finished > TASK_TTL_MS || tasks.size > MAX_TASKS)) {
@@ -314,6 +367,10 @@ export function createGateway(driver, key, { profiles = new ChromeProfiles(), op
       }
       if (request.method === 'POST' && path === '/admin/chrome-profiles/pair') {
         return send(response, 200, profiles.issueCode());
+      }
+      if (request.method === 'POST' && path === '/admin/chrome-profiles/wake') {
+        profiles.requestWake();
+        return send(response, 200, { woke: true, ...profiles.list() });
       }
       if (request.method === 'PUT' && path === '/admin/chrome-profiles/selection') {
         const { id } = await jsonBody(request);
@@ -388,6 +445,7 @@ export function createGateway(driver, key, { profiles = new ChromeProfiles(), op
           const data = await jsonBody(request);
           if (data.async === true) return send(response, 202, submit(data, 'image'));
           if (!profiles.pool && isBusy()) throw new RequestError(429, 'Muse Browser đang xử lý yêu cầu khác.');
+          await ensureAvailableProfile();
           const prompt = mediaPrompt(data, 'image');
           const files = imageAttachment(data.reference_image);
           const url = await schedule(
@@ -399,6 +457,7 @@ export function createGateway(driver, key, { profiles = new ChromeProfiles(), op
         if (path === '/v1/chat/completions') {
           const data = await jsonBody(request);
           if (!profiles.pool && isBusy()) throw new RequestError(429, 'Muse Browser đang xử lý yêu cầu khác.');
+          await ensureAvailableProfile();
           const seconds = Number.isFinite(data.timeout) ? Math.max(1, Math.min(120, data.timeout)) : 35;
           const prompt = chatPrompt(data.messages);
           const files = imageAttachment(data.reference_image);
