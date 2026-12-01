@@ -776,3 +776,78 @@ def test_write_beats_dialogue_only_enforces_contract_and_normalizes_short_names(
     assert inferred_by_name["Lục Thần"]["muse_voice"]["voice_id"] == "avocado_v2:MAI_03"
     assert inferred_by_name["Tô An Nhiên"]["muse_voice"]["voice_id"] == "avocado_v2:MAI_01"
     assert inferred_video["scenes"][0]["voiceover"] == ""
+
+
+def test_write_beats_cinematic_pacing_cleans_list_dialogue_and_speaker_tag(monkeypatch):
+    import studio_workflow as workflow
+
+    seen_payloads = []
+
+    async def fake_ask(system, user):
+        payload = json.loads(user)
+        seen_payloads.append((system, payload))
+        return {
+            "scenes": [
+                {
+                    "index": 1,
+                    "title": "Đại sảnh rực sáng",
+                    "beat_role": "ESTABLISH_HOOK",
+                    "exit_state": "An Nhiên nhìn chằm chằm lên màn hình sân khấu",
+                    "prompt": "Wide shot of warm crystal ballroom at night, Tô An Nhiên holding blueprints.",
+                    "voiceover": "",
+                    "dialogue": ["Tô An Nhiên [on_screen]: Đêm nay, tôi sẽ chứng minh sự thật.']"],
+                    "characters": ["Tô An Nhiên"],
+                    "setting": "Đại sảnh khách sạn 5 sao buổi tối",
+                },
+                {
+                    "index": 2,
+                    "title": "Trình Hạo cướp công",
+                    "beat_role": "INCITING_ACTION",
+                    "exit_state": "Trình Hạo cầm micro giơ bản vẽ lên cao",
+                    "prompt": "Medium shot on stage: VP Trình Hạo holds a microphone pointing at the screen.",
+                    "voiceover": "",
+                    "dialogue": "Trình Hạo [speaker]: Bản thiết kế này là của chúng tôi.",
+                    "characters": ["Trình Hạo"],
+                    "setting": "Đại sảnh khách sạn 5 sao buổi tối",
+                },
+                {
+                    "index": 3,
+                    "title": "Ánh mắt sững sờ",
+                    "beat_role": "REACTION",
+                    "exit_state": "An Nhiên siết chặt hồ sơ bước lên bậc thang",
+                    "prompt": "Close-up reaction of Tô An Nhiên freezing in shock staring at Trình Hạo.",
+                    "voiceover": "",
+                    "dialogue": "['An Nhiên [on_screen]: Rõ ràng đó là bản vẽ gốc của tôi!']",
+                    "characters": ["An Nhiên"],
+                    "setting": "Đại sảnh khách sạn 5 sao buổi tối",
+                },
+            ]
+        }
+
+    monkeypatch.setattr(workflow, "ask_json", fake_ask)
+
+    video = {
+        "visual_style": "cinematic",
+        "workshop": {"topic": "Bản hợp đồng nửa đêm", "dialogue_only": True},
+        "clip_audio_mode": "native",
+        "muse_narrator": None,
+        "cast": [
+            {"id": "an_nhien", "kind": "character", "name": "Tô An Nhiên", "description": "Nữ kiến trúc sư"},
+            {"id": "trinh_hao", "kind": "character", "name": "Trình Hạo", "description": "Phó tổng"},
+        ],
+        "scenes": [{"index": i, "duration": 8, "prompt": "", "voiceover": ""} for i in (1, 2, 3, 4, 5)],
+    }
+    asyncio.run(workflow.write_beats(video, [1, 2, 3]))
+
+    system_prompt, payload = seen_payloads[0]
+    assert "REACTION" in system_prompt
+    assert "Visual Baton Pass" in system_prompt
+    assert len(payload["beat_plan"]) == 3
+    assert payload["beat_plan"][2]["beat_role"] == "REACTION"
+
+    assert video["scenes"][0]["dialogue"] == "Tô An Nhiên [on_screen]: Đêm nay, tôi sẽ chứng minh sự thật."
+    assert video["scenes"][1]["dialogue"] == "Trình Hạo [on_screen]: Bản thiết kế này là của chúng tôi."
+    assert video["scenes"][2]["dialogue"] == "Tô An Nhiên [on_screen]: Rõ ràng đó là bản vẽ gốc của tôi!"
+    assert video["scenes"][2]["beat_role"] == "REACTION"
+    assert video["scenes"][1]["exit_state"] == "Trình Hạo cầm micro giơ bản vẽ lên cao"
+    assert any("Đổi toàn bộ nhân vật" in w for w in video.get("continuity_warnings", []))

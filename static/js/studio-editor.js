@@ -1200,6 +1200,17 @@ function drawGuidedBoard(board, v) {
       )
       .join("") +
     "</div>";
+  const beatRoleLabels = {
+    ESTABLISH_HOOK: "Mở màn",
+    INCITING_ACTION: "Châm ngòi",
+    REACTION: "Phản ứng",
+    CONFRONT_COUNTER: "Đối chất",
+    ESCALATION: "Đẩy cao trào",
+    CLIMAX_TURN: "Đỉnh điểm",
+    BRIDGE: "Cầu nối",
+    NEW_BLOCK_ENTRY: "Sang đoạn mới",
+    PAYOFF_CLIFFHANGER: "Chốt hạ",
+  };
   const shot = (s) => {
     const previous = scenes[scenes.indexOf(s) - 1];
     const dialogueLines = String(s.dialogue || "")
@@ -1274,6 +1285,9 @@ function drawGuidedBoard(board, v) {
       "</strong><small>" +
       Number(s.duration) +
       " giây" +
+      (s.beat_role
+        ? " · 🎬 " + esc(beatRoleLabels[s.beat_role] || s.beat_role)
+        : "") +
       (() => {
         const sp = estSpeechSec(s);
         if (!sp) return "";

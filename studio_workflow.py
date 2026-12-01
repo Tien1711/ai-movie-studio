@@ -21,6 +21,12 @@ import batch_video_engine as batch
 import comic_pipeline
 import composer
 import qc
+from cinema_pacing import (
+    audit_script_pacing,
+    normalize_dialogue_raw,
+    normalize_speaker_delivery,
+    plan_beat_sheet,
+)
 from consistency import (
     build_bridge_scenes_for_jumps,
     opening_reference,
@@ -701,8 +707,14 @@ async def write_beats(v, indexes):
         spec.get("dialogue_only")
         or (v.get("clip_audio_mode") == "native" and not v.get("muse_narrator"))
     )
+    seconds_per_scene = int(v["scenes"][0].get("duration") or 8)
+    beat_sheet = plan_beat_sheet(len(v["scenes"]), seconds_per_scene)
+    beat_by_index = {b["index"]: b for b in beat_sheet}
     previous = [
-        {key: s.get(key, "") for key in ("title", "prompt", "dialogue", "voiceover")}
+        {
+            key: s.get(key, "")
+            for key in ("title", "prompt", "dialogue", "voiceover", "exit_state")
+        }
         for s in v["scenes"]
         if s.get("prompt") and s["index"] < indexes[0]
     ]
@@ -711,8 +723,9 @@ async def write_beats(v, indexes):
         "skill": spec.get("text", ""),
         "total_scenes": len(v["scenes"]),
         "requested_scene_numbers": indexes,
-        "seconds_per_scene": v["scenes"][0]["duration"],
+        "seconds_per_scene": seconds_per_scene,
         "dialogue_only": dialogue_only,
+        "beat_plan": [beat_by_index[i] for i in indexes if i in beat_by_index],
         "style": batch.BATCH_VISUAL_STYLES[v["visual_style"]]["prompt_suffix"],
         "characters": [
             {"name": c["name"], "description": c.get("description", "")}
@@ -738,36 +751,45 @@ async def write_beats(v, indexes):
         else "Output ONLY raw valid JSON with no markdown code fences, no intro text, and no explanation. "
         'Return a JSON object with a single key "scenes" containing the array of requested scenes (e.g. {"scenes": [...]}). '
     )
+    cinematic_rules = (
+        "CRITICAL PACING & CONTINUITY (ALL GENRES): Follow each scene's beat_role, block, shot_scale, and baton_rule "
+        "in beat_plan strictly. NEVER skip emotional REACTION shots and NEVER jump abruptly over intermediate actions "
+        "or cram multiple plot twists into a single scene. Use Visual Baton Pass: open each scene directly from the "
+        "exact exit_state/focal cue of the preceding scene and return a concise exit_state string describing the end pose, "
+        "prop, gaze, or movement for the next shot. Keep setting and lighting locked inside each block, changing setting "
+        "only after a BRIDGE shot into NEW_BLOCK_ENTRY (new_segment=true). "
+        "ALWAYS output dialogue as a plain string (NEVER a JSON array/list); use [on_screen] whenever the speaker is visible "
+        "in frame (including holding a microphone), and ONLY use [speaker] for an off-screen loudspeaker/intercom."
+    )
     if dialogue_only:
         scene_contract = (
-            "Write a continuous dialogue-driven film following the supplied creative brief and skill. "
-            "Each scene object in order must contain index, title, "
-            "prompt (visual action, camera, lighting and expressions matching named characters. Only an on-screen "
-            "speaker moves their lips; for a device or off-screen voice, frame the device or a silent listener. "
+            "Write a continuous dialogue-driven film following the supplied creative brief, skill, and beat_plan. "
+            + cinematic_rules
+            + " Each scene object in order must contain index, title, beat_role, exit_state, "
+            "prompt (match the scene's shot_scale, visual action, lighting, and named characters; only an on-screen "
+            "speaker moves their lips; for off-screen/device speech frame the device or silent listener. "
             "IMPORTANT: end the prompt with a concise English voice/tone delivery cue matching the speaker, e.g. "
             "'<Character> speaks calmly in a deep resonant male voice.' or '<Character> replies sharply in a clear young female voice.'), "
-            "voiceover (MUST ALWAYS be an empty string \"\" — NEVER write third-person narration), "
-            "dialogue (REQUIRED for every speaking scene: 1 crisp Vietnamese spoken line of 9-13 words so it fits cleanly "
-            "inside the clip duration without cutoffs, formatted strictly as 'Character Name [on_screen]: short Vietnamese spoken line' — "
-            "or use source offscreen/phone/radio/speaker/thought when appropriate). "
-            "Also return characters (1-2 names actually visible), setting (specific place and time-of-day lighting kept consistent "
-            "with preceding_setting without abrupt day/night jumps), new_segment (boolean), transition_out (cut or dissolve). "
-            "Continue the preceding beats and use the exact registered character names."
+            'voiceover (MUST ALWAYS be an empty string "" — NEVER write third-person narration), '
+            "dialogue (REQUIRED for every speaking scene: 1 crisp Vietnamese spoken line following word_budget (e.g. 9-13 words for 8s clips), formatted "
+            "strictly as a plain string 'Character Name [on_screen]: short Vietnamese spoken line' or offscreen/phone/radio/speaker/thought), "
+            "characters (1-2 names actually visible), setting (specific place and time-of-day lighting kept consistent "
+            "within each block), new_segment (boolean), transition_out (cut or dissolve). "
+            "Continue preceding_beats and use the exact registered character names."
         )
     else:
         scene_contract = (
-            "Write a continuous film following the supplied creative brief and skill. "
-            "Each scene object in order must contain index, title, "
-            "prompt (visual action, camera, lighting and expressions matching named characters. Only an on-screen "
-            "speaker moves their lips. For a device or off-screen voice, frame the device or a silent listener), "
-            "voiceover (a Vietnamese third-person narrator line that fits the seconds; use an empty string "
+            "Write a continuous film following the supplied creative brief, skill, and beat_plan. "
+            + cinematic_rules
+            + " Each scene object in order must contain index, title, beat_role, exit_state, "
+            "prompt (match the scene's shot_scale, visual action, lighting, and named characters; only an on-screen "
+            "speaker moves their lips; for a device or off-screen voice, frame the device or a silent listener), "
+            "voiceover (a Vietnamese third-person narrator line that fits seconds_per_scene; use an empty string "
             "when the brief excludes narration or the scene calls for character dialogue only or silence), "
-            "dialogue (empty for scenes without character speech, otherwise one 'Character Name [source]: short spoken line' "
-            "per line in speaking order. Source is on_screen, offscreen, phone, radio, speaker, or thought. "
-            "Use 'speaker' for a loudspeaker. Keep a single source per scene when channels change). "
-            "Also return characters (names actually visible), setting (place and story time, repeated verbatim until it changes), "
-            "new_segment (boolean), transition_out (cut or dissolve). Continue the preceding beats. "
-            "Use exactly the supplied or newly registered character names."
+            "dialogue (empty string for silent scenes, otherwise a plain string 'Character Name [source]: short spoken line' "
+            "with one line per turn; source is on_screen, offscreen, phone, radio, speaker, or thought), "
+            "characters (names actually visible), setting (place and story time, repeated verbatim within the block), "
+            "new_segment (boolean), transition_out (cut or dissolve). Continue preceding_beats using exact character names."
         )
     system_prompt = response + scene_contract
     user_prompt = json.dumps(payload, ensure_ascii=False)
@@ -815,7 +837,7 @@ async def write_beats(v, indexes):
             matched = _match_cast_speaker(raw_name, v.get("cast", []))
             if matched and matched not in names:
                 names.append(matched)
-        raw_dialogue = str(r.get("dialogue") or "").strip()[:3000]
+        raw_dialogue = normalize_dialogue_raw(r.get("dialogue"))[:3000]
         clean_dialogue = ""
         if raw_dialogue:
             valid_lines = []
@@ -827,7 +849,7 @@ async def write_beats(v, indexes):
                 if not sep:
                     continue
                 source_match = re.fullmatch(
-                    r"(.+?)\s*(\[[a-z_]+\])\s*", speaker_part, re.I
+                    r"(.+?)\s*\[([a-z_]+)\]\s*", speaker_part, re.I
                 )
                 base_speaker = (
                     source_match[1].strip() if source_match else speaker_part.strip()
@@ -835,12 +857,11 @@ async def write_beats(v, indexes):
                 canonical = _match_cast_speaker(base_speaker, v.get("cast", []))
                 if not canonical:
                     continue
-                if source_match:
-                    bracket_part = f" {source_match[2].lower()}"
-                elif dialogue_only:
-                    bracket_part = " [on_screen]"
-                else:
-                    bracket_part = ""
+                raw_delivery = source_match[2].lower() if source_match else None
+                effective_delivery = normalize_speaker_delivery(
+                    raw_delivery, r["prompt"], dialogue_only=dialogue_only
+                )
+                bracket_part = f" [{effective_delivery}]" if effective_delivery else ""
                 candidate = f"{canonical}{bracket_part}: {text_part.strip()}"
                 try:
                     _, (line,) = resolve_scene_cast(
@@ -854,6 +875,7 @@ async def write_beats(v, indexes):
                 valid_lines.append(f"{line['character']}{source}: {line['text']}")
             clean_dialogue = "\n".join(valid_lines)
         resolve_scene_cast({"characters": names}, v.get("cast", []))
+        beat_meta = beat_by_index.get(r["index"], {})
         target.update(
             characters=names,
             setting=str(r.get("setting") or "")[:500],
@@ -864,7 +886,17 @@ async def write_beats(v, indexes):
             direction=r["prompt"],
             voiceover="" if dialogue_only else r["voiceover"],
             dialogue=clean_dialogue,
+            beat_role=str(r.get("beat_role") or beat_meta.get("beat_role") or ""),
+            shot_scale=str(r.get("shot_scale") or beat_meta.get("shot_scale") or ""),
+            block=beat_meta.get("block"),
+            exit_state=str(r.get("exit_state") or "")[:300],
             error=None,
+        )
+    pacing_warnings = audit_script_pacing(v["scenes"], seconds_per_scene)
+    if pacing_warnings:
+        existing_warnings = list(v.get("continuity_warnings") or [])
+        v["continuity_warnings"] = list(
+            dict.fromkeys([*existing_warnings, *pacing_warnings])
         )
 
 
@@ -2503,6 +2535,7 @@ def run(video):
                     "operation": op,
                     "cast": video.get("cast", []),
                     "scenes": video["scenes"],
+                    "continuity_warnings": video.get("continuity_warnings", []),
                 },
             )
         manager.update_video(
@@ -2511,6 +2544,7 @@ def run(video):
                 **INVALID_FINAL,
                 "operation": None,
                 "scenes": video["scenes"],
+                "continuity_warnings": video.get("continuity_warnings", []),
                 "status": "review",
                 "error": "\n".join(op["errors"]) or None,
                 "current_step": "Chờ duyệt phân cảnh",
