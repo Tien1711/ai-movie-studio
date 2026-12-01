@@ -23,6 +23,7 @@ import composer
 import qc
 from cinema_pacing import (
     audit_script_pacing,
+    compact_beat_plan,
     normalize_dialogue_raw,
     normalize_speaker_delivery,
     plan_beat_sheet,
@@ -725,7 +726,7 @@ async def write_beats(v, indexes):
         "requested_scene_numbers": indexes,
         "seconds_per_scene": seconds_per_scene,
         "dialogue_only": dialogue_only,
-        "beat_plan": [beat_by_index[i] for i in indexes if i in beat_by_index],
+        "beat_plan": compact_beat_plan(beat_sheet, indexes),
         "style": batch.BATCH_VISUAL_STYLES[v["visual_style"]]["prompt_suffix"],
         "characters": [
             {"name": c["name"], "description": c.get("description", "")}
@@ -752,12 +753,12 @@ async def write_beats(v, indexes):
         'Return a JSON object with a single key "scenes" containing the array of requested scenes (e.g. {"scenes": [...]}). '
     )
     cinematic_rules = (
-        "CRITICAL PACING & CONTINUITY (ALL GENRES): Follow each scene's beat_role, block, shot_scale, and baton_rule "
-        "in beat_plan strictly. NEVER skip emotional REACTION shots and NEVER jump abruptly over intermediate actions "
-        "or cram multiple plot twists into a single scene. Use Visual Baton Pass: open each scene directly from the "
-        "exact exit_state/focal cue of the preceding scene and return a concise exit_state string describing the end pose, "
-        "prop, gaze, or movement for the next shot. Keep setting and lighting locked inside each block, changing setting "
-        "only after a BRIDGE shot into NEW_BLOCK_ENTRY (new_segment=true). "
+        "CRITICAL PACING & CONTINUITY (ALL GENRES): Follow each scene's beat_role, block, and shot_scale in beat_plan "
+        "strictly (REACTION = immediate opposing reaction before any counter-move; CONFRONT_COUNTER/ESCALATION/CLIMAX_TURN = "
+        "continuous real-time escalation; BRIDGE = physical move into next setting; NEW_BLOCK_ENTRY = arrive from BRIDGE). "
+        "NEVER skip REACTION shots or cram multiple plot twists into one scene. Use Visual Baton Pass: open each scene from the "
+        "exact exit_state of the preceding scene and return a concise exit_state string describing the end pose, prop, or gaze. "
+        "Keep setting and lighting locked inside each block, changing setting only after BRIDGE into NEW_BLOCK_ENTRY (new_segment=true). "
         "ALWAYS output dialogue as a plain string (NEVER a JSON array/list); use [on_screen] whenever the speaker is visible "
         "in frame (including holding a microphone), and ONLY use [speaker] for an off-screen loudspeaker/intercom."
     )
@@ -2483,7 +2484,9 @@ def run(video):
                         "scenes": video["scenes"],
                     },
                 )
-        chunk_size = 6 if op["action"] == "write" else 1
+        chunk_size = (
+            3 if (video.get("workshop") or {}).get("dialogue_only") else 6
+        ) if op["action"] == "write" else 1
         if op["action"] == "image":
             chunk_size = asyncio.run(image_workers(op.get("max_concurrent", 12)))
         while op["pending"]:

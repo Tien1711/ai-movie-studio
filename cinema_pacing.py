@@ -149,6 +149,29 @@ def plan_beat_sheet(total_scenes: int, seconds_per_scene: int = 8) -> list[dict[
     return plan
 
 
+def compact_beat_plan(
+    beat_sheet: list[dict[str, Any]],
+    indexes: list[int],
+) -> list[dict[str, Any]]:
+    """Return a compact per-scene schedule without repeating verbose rule prose."""
+    requested = set(indexes)
+    compact: list[dict[str, Any]] = []
+    for item in beat_sheet:
+        if item["index"] not in requested:
+            continue
+        entry = {
+            "index": item["index"],
+            "block": item["block"],
+            "beat_role": item["beat_role"],
+            "shot_scale": item["shot_scale"],
+            "word_budget": item["word_budget"],
+        }
+        if item.get("new_segment_hint"):
+            entry["new_segment_hint"] = True
+        compact.append(entry)
+    return compact
+
+
 def _clean_dialogue_line(line: str) -> str:
     cleaned = line.strip()
     if not cleaned:
