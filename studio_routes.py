@@ -366,6 +366,7 @@ class Workshop(BaseModel):
         "cinema", "headline", "boxed", "karaoke", "word_box", "neon"
     ] = "cinema"
     subtitle_position: Literal["bottom", "middle", "top"] = "bottom"
+    dialogue_only: bool = False
 
 
 class AssistantBrief(Workshop):
@@ -381,7 +382,7 @@ def create_workshop(req, cast, count=None):
         if not path.is_file():
             raise HTTPException(404, "Skill không còn tồn tại.")
         spec.update(json.loads(path.read_text(encoding="utf-8")))
-    cast = [*cast, *(validated_ref(r) for r in req.portraits)]
+    cast = [*(dict(c) for c in cast), *(validated_ref(r) for r in req.portraits)]
     if len(cast) > 6:
         raise HTTPException(422, "Chọn tối đa sáu nhân vật khoá cứng.")
     n = count if count is not None else math.ceil(req.minutes * 60 / req.seconds)
@@ -389,6 +390,27 @@ def create_workshop(req, cast, count=None):
         {"index": i, "duration": req.seconds, "prompt": "", "voiceover": ""}
         for i in range(1, n + 1)
     ]
+    extra = {
+        "guided": True,
+        "render_mode": "ai_video",
+        "studio_source": "muse_studio",
+        "workshop": spec,
+        "cast": cast,
+        "subtitle_style": req.subtitle_style,
+        "subtitle_position": req.subtitle_position,
+    }
+    if getattr(req, "dialogue_only", False):
+        spec["dialogue_only"] = True
+        for idx, person in enumerate(cast):
+            if not person.get("muse_voice"):
+                person["muse_voice"] = wf.default_muse_voice_for_character(person, idx)
+        extra.update(
+            {
+                "clip_audio_mode": "native",
+                "muse_narrator": None,
+                "include_subtitles": False,
+            }
+        )
     items = batch.BATCH_MANAGER.add_batch(
         [req.topic.strip()[:160]],
         scenes_count=n,
@@ -397,15 +419,7 @@ def create_workshop(req, cast, count=None):
         aspect_ratio=req.ratio,
         auto_run=False,
         scripts=[{"scenes": scenes}],
-        extra={
-            "guided": True,
-            "render_mode": "ai_video",
-            "studio_source": "muse_studio",
-            "workshop": spec,
-            "cast": cast,
-            "subtitle_style": req.subtitle_style,
-            "subtitle_position": req.subtitle_position,
-        },
+        extra=extra,
     )
     vid = items[0]["id"]
     wf.command(vid, Command(action="write", version=items[0]["updated_at"]))

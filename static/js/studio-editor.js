@@ -572,6 +572,7 @@ async function initWorkshop() {
     btn("Từ thư viện", "cast") +
     btn("Từ ảnh", "portrait") +
     '</div><div id="msPortraits" class="studio-cast"></div>' +
+    '<label class="studio-field" style="display:flex;align-items:center;gap:8px;cursor:pointer;margin:8px 0;"><input type="checkbox" name="dialogue_only" value="1" checked style="width:auto;margin:0;"><span><strong>Thuần thoại nhân vật</strong> (AI nói trực tiếp · không lời kể · không phụ đề)</span></label>' +
     '<button type="submit" class="btn btn-primary">Viết kịch bản theo chủ đề</button><p role="status"></p></form></div>';
   let chosen = "",
     cast = [];
@@ -695,6 +696,7 @@ async function initWorkshop() {
         ...Object.fromEntries(new FormData(form)),
         minutes: Number(form.minutes.value),
         seconds: Number(form.seconds.value),
+        dialogue_only: Boolean(form.dialogue_only?.checked),
         skill_id: chosen,
         cast_ids: cast.filter((r) => r.id).map((r) => r.id),
         portraits: cast.filter((r) => !r.id),
@@ -1200,6 +1202,43 @@ function drawGuidedBoard(board, v) {
     "</div>";
   const shot = (s) => {
     const previous = scenes[scenes.indexOf(s) - 1];
+    const dialogueLines = String(s.dialogue || "")
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    const dialogueHtml = dialogueLines.length
+      ? '<div class="ms-shot-dialogue" style="margin:8px 0;padding:8px 10px;border-radius:8px;background:var(--bg1, rgba(15,23,42,0.4));border:1px solid var(--border);font-size:13px;line-height:1.5;">' +
+        dialogueLines
+          .map((line) => {
+            const sep = line.indexOf(":");
+            if (sep > 0) {
+              const speaker = line.slice(0, sep).trim();
+              const text = line.slice(sep + 1).trim();
+              return (
+                '<div style="margin:2px 0;">💬 <b>' +
+                esc(speaker) +
+                "</b>: " +
+                esc(text) +
+                "</div>"
+              );
+            }
+            return '<div style="margin:2px 0;">💬 ' + esc(line) + "</div>";
+          })
+          .join("") +
+        "</div>"
+      : "";
+    const voiceoverText = String(s.voiceover || "").trim();
+    const voiceoverHtml = voiceoverText
+      ? '<p class="ms-shot-vo">🎙️ ' + esc(voiceoverText) + "</p>"
+      : "";
+    const speechHtml =
+      dialogueHtml || voiceoverHtml
+        ? dialogueHtml + voiceoverHtml
+        : s.comic_panel
+          ? ""
+          : "<p>" +
+            esc(s.prompt ? "Cảnh không có lời thoại" : "Đang chờ kịch bản") +
+            "</p>";
     const index = Number(s.index),
       state = s.error
         ? "error"
@@ -1359,9 +1398,7 @@ function drawGuidedBoard(board, v) {
           action("Bỏ bản trước", "discard_previous") +
           "</details>"
         : "") +
-      "<p>" +
-      esc(s.voiceover || (s.comic_panel ? "" : "Đang chờ kịch bản")) +
-      "</p>" +
+      speechHtml +
       (s.speech
         ? '<audio controls preload="none" src="' +
           mediaUrl(v, s, "speech") +
@@ -1741,14 +1778,20 @@ async function guidedAction(v, b) {
     else if (op === "compose" || op === "narrated") {
       const narrated = op === "narrated";
       const useStills = narrated && scenes.some((scene) => !scene.approved);
+      const noSubs = v.include_subtitles === false;
       const note = useStills
         ? "<p>Các cảnh chưa có clip sẽ dùng ảnh đã duyệt có chuyển động nhẹ.</p>"
         : "";
       return dialog(
         narrated ? "Dựng phim có lời kể" : "Ghép clip · giữ tiếng AI",
-        note + '<label>Phụ đề<select name="subtitles"><option value="yes">' +
+        note +
+          '<label>Phụ đề<select name="subtitles"><option value="yes"' +
+          (noSubs ? "" : " selected") +
+          ">" +
           (narrated ? "Gắn phụ đề và xuất SRT" : "Xuất tệp SRT riêng") +
-          '</option><option value="no">Không phụ đề</option></select></label>',
+          '</option><option value="no"' +
+          (noSubs ? " selected" : "") +
+          ">Không phụ đề</option></select></label>",
         (data) => stage(v, op, [], {
           include_subtitles: data.get("subtitles") === "yes",
           allow_stills: useStills,

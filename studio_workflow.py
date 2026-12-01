@@ -427,6 +427,10 @@ def skill_text(data, filename):
     return result
 
 
+class MuseScriptFormatError(ValueError):
+    """Muse replied without the requested script structure."""
+
+
 def parse_llm_json(raw: str):
     """Extract a balanced JSON object or array from noisy LLM / Browser DOM replies."""
     cleaned = (
@@ -437,7 +441,7 @@ def parse_llm_json(raw: str):
         .strip()
     )
     if not cleaned:
-        raise ValueError(
+        raise MuseScriptFormatError(
             "Muse trả về phản hồi rỗng. Hãy bấm 'Viết tiếp kịch bản' để thử lại."
         )
 
@@ -498,7 +502,7 @@ def parse_llm_json(raw: str):
         return best
 
     snippet = re.sub(r"\s+", " ", cleaned)[:120]
-    raise ValueError(
+    raise MuseScriptFormatError(
         "Muse chưa trả đúng định dạng JSON kịch bản "
         f"(nhận được: {snippet!r}). Hãy bấm 'Viết tiếp kịch bản' để thử lại."
     )
@@ -558,10 +562,147 @@ async def ask_json(system, user, reference_image=None, response_parser=parse_llm
         return response_parser(raw)
 
 
+def validate_workshop_script(data, indexes, infer_cast):
+    characters = []
+    if infer_cast:
+        if not isinstance(data, dict) or not isinstance(data.get("characters"), list):
+            raise MuseScriptFormatError(
+                'Muse chưa trả kịch bản mở đầu dạng JSON object có hai mục "characters" và "scenes".'
+            )
+        characters = data["characters"][:6]
+        for character in characters:
+            if not isinstance(character, dict) or not all(
+                isinstance(character.get(key), str) and character[key].strip()
+                for key in ("name", "description")
+            ):
+                raise MuseScriptFormatError("Hồ sơ nhân vật thiếu tên hoặc mô tả.")
+    rows = data.get("scenes") if isinstance(data, dict) else data
+    if not isinstance(rows, list) or len(rows) != len(indexes):
+        raise MuseScriptFormatError("Muse trả sai số cảnh.")
+    for index, row in zip(indexes, rows):
+        if not isinstance(row, dict):
+            raise MuseScriptFormatError("Dữ liệu phân cảnh không hợp lệ.")
+        raw_index = row.get("index")
+        if isinstance(raw_index, str) and raw_index.strip().isdecimal():
+            raw_index = int(raw_index)
+        if type(raw_index) is not int or raw_index != index:
+            raise MuseScriptFormatError("Muse trả sai thứ tự cảnh.")
+        if not all(
+            isinstance(row.get(key), str) and 0 < len(row[key].strip()) <= 3000
+            for key in ("title", "prompt")
+        ):
+            raise MuseScriptFormatError("Kịch bản trả về thiếu tiêu đề hoặc mô tả hình ảnh.")
+        if "voiceover" not in row or row["voiceover"] is None:
+            row["voiceover"] = ""
+        if not isinstance(row["voiceover"], str) or len(row["voiceover"].strip()) > 3000:
+            raise MuseScriptFormatError("Lời kể của cảnh không hợp lệ.")
+        names = row.get("characters", [])
+        if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+            raise MuseScriptFormatError("Danh sách nhân vật của cảnh không hợp lệ.")
+        row["index"] = index
+    return characters, rows
+
+
+_MALE_VOICE_KEYWORDS = (
+    "tổng tài",
+    "chủ tịch",
+    "tướng quân",
+    "hoàng đế",
+    "quốc vương",
+    "nam ",
+    "chàng ",
+    "cậu ",
+    "ông ",
+    "lão ",
+    "anh ",
+    "bác ",
+    "chú ",
+    "đàn ông",
+    "con trai",
+    "businessman",
+    "male",
+    " man",
+    "ceo man",
+    "father",
+)
+
+
+def is_male_character(person: dict) -> bool:
+    """Nhận diện nhân vật nam từ giọng TTS hoặc tên/mô tả để chọn Voice ID mặc định."""
+    voice_hint = str(person.get("voice") or "").casefold()
+    text_hint = f"{person.get('name') or ''} {person.get('description') or ''}".casefold()
+    return "namminh" in voice_hint or any(kw in text_hint for kw in _MALE_VOICE_KEYWORDS)
+
+
+def default_muse_voice_for_character(person: dict, idx: int = 0) -> dict:
+    """Tạo cấu hình giọng Muse mặc định (MAI_03 nam / MAI_01 nữ) với tốc độ lệch nhẹ theo vai."""
+    if is_male_character(person):
+        return {
+            "voice_id": "avocado_v2:MAI_03",
+            "language": "vi",
+            "speed": [0.95, 0.92, 0.93, 0.98][idx % 4],
+            "delivery": "on_screen",
+        }
+    return {
+        "voice_id": "avocado_v2:MAI_01",
+        "language": "vi",
+        "speed": [1.0, 1.04, 0.97, 1.02][idx % 4],
+        "delivery": "on_screen",
+    }
+
+
+def _match_cast_speaker(raw_speaker: str, cast: list[dict]) -> str | None:
+    """Khớp tên người nói về tên chuẩn trong dàn cast, tránh rơi thoại khi AI viết rút gọn."""
+    base = re.sub(r"\s*\[[a-z_]+\]\s*$", "", str(raw_speaker or ""), flags=re.I).strip()
+    key = base.casefold()
+    if not key:
+        return None
+    entries = [
+        (
+            str(c["name"]).strip(),
+            {
+                str(alias).strip().casefold()
+                for alias in (c.get("id"), c.get("name"), *(c.get("aliases") or []))
+                if alias and str(alias).strip()
+            },
+        )
+        for c in (cast or [])
+        if c.get("kind", "character") == "character" and str(c.get("name") or "").strip()
+    ]
+    for canonical, aliases_lower in entries:
+        if key in aliases_lower:
+            return canonical
+    if len(key) < 2:
+        return None
+    key_pattern = re.compile(rf"(?:^|\W){re.escape(key)}(?:$|\W)")
+    word_matches = [
+        canonical
+        for canonical, _ in entries
+        if key_pattern.search(canonical.casefold())
+        or re.search(rf"(?:^|\W){re.escape(canonical.casefold())}(?:$|\W)", key)
+    ]
+    if len(word_matches) == 1:
+        return word_matches[0]
+    sub_matches = [
+        canonical
+        for canonical, _ in entries
+        if (canon_low := canonical.casefold()).endswith(key)
+        or key in canon_low
+        or canon_low in key
+    ]
+    if len(sub_matches) == 1:
+        return sub_matches[0]
+    return None
+
+
 async def write_beats(v, indexes):
     spec = v["workshop"]
+    dialogue_only = bool(
+        spec.get("dialogue_only")
+        or (v.get("clip_audio_mode") == "native" and not v.get("muse_narrator"))
+    )
     previous = [
-        s["voiceover"]
+        {key: s.get(key, "") for key in ("title", "prompt", "dialogue", "voiceover")}
         for s in v["scenes"]
         if s.get("prompt") and s["index"] < indexes[0]
     ]
@@ -571,6 +712,7 @@ async def write_beats(v, indexes):
         "total_scenes": len(v["scenes"]),
         "requested_scene_numbers": indexes,
         "seconds_per_scene": v["scenes"][0]["duration"],
+        "dialogue_only": dialogue_only,
         "style": batch.BATCH_VISUAL_STYLES[v["visual_style"]]["prompt_suffix"],
         "characters": [
             {"name": c["name"], "description": c.get("description", "")}
@@ -596,122 +738,83 @@ async def write_beats(v, indexes):
         else "Output ONLY raw valid JSON with no markdown code fences, no intro text, and no explanation. "
         'Return a JSON object with a single key "scenes" containing the array of requested scenes (e.g. {"scenes": [...]}). '
     )
-    system_prompt = (
-        response
-        + "Write a continuous film following the supplied creative brief and skill. "
-        "Each scene object in order must contain index, title, "
-        "prompt (visual action, camera, lighting and expressions matching named characters. Only an on-screen "
-        "speaker moves their lips. For a device or off-screen voice, frame the device or a silent listener), "
-        "voiceover (Vietnamese 3rd-person off-screen narrator line that fits the seconds), "
-        "dialogue (empty for narration-only beats, otherwise one 'Character Name [source]: short spoken line' "
-        "per line in speaking order. Source is on_screen, offscreen, phone, radio, speaker, or thought. "
-        "Use 'speaker' for a loudspeaker. Keep a single source per scene when channels change). "
-        "Also return characters (names actually visible), setting (place and story time, repeated verbatim until it changes), "
-        "new_segment (boolean), transition_out (cut or dissolve). Continue the preceding beats. "
-        "Use exactly the supplied or newly registered character names."
-    )
+    if dialogue_only:
+        scene_contract = (
+            "Write a continuous dialogue-driven film following the supplied creative brief and skill. "
+            "Each scene object in order must contain index, title, "
+            "prompt (visual action, camera, lighting and expressions matching named characters. Only an on-screen "
+            "speaker moves their lips; for a device or off-screen voice, frame the device or a silent listener. "
+            "IMPORTANT: end the prompt with a concise English voice/tone delivery cue matching the speaker, e.g. "
+            "'<Character> speaks calmly in a deep resonant male voice.' or '<Character> replies sharply in a clear young female voice.'), "
+            "voiceover (MUST ALWAYS be an empty string \"\" — NEVER write third-person narration), "
+            "dialogue (REQUIRED for every speaking scene: 1 crisp Vietnamese spoken line of 9-13 words so it fits cleanly "
+            "inside the clip duration without cutoffs, formatted strictly as 'Character Name [on_screen]: short Vietnamese spoken line' — "
+            "or use source offscreen/phone/radio/speaker/thought when appropriate). "
+            "Also return characters (1-2 names actually visible), setting (specific place and time-of-day lighting kept consistent "
+            "with preceding_setting without abrupt day/night jumps), new_segment (boolean), transition_out (cut or dissolve). "
+            "Continue the preceding beats and use the exact registered character names."
+        )
+    else:
+        scene_contract = (
+            "Write a continuous film following the supplied creative brief and skill. "
+            "Each scene object in order must contain index, title, "
+            "prompt (visual action, camera, lighting and expressions matching named characters. Only an on-screen "
+            "speaker moves their lips. For a device or off-screen voice, frame the device or a silent listener), "
+            "voiceover (a Vietnamese third-person narrator line that fits the seconds; use an empty string "
+            "when the brief excludes narration or the scene calls for character dialogue only or silence), "
+            "dialogue (empty for scenes without character speech, otherwise one 'Character Name [source]: short spoken line' "
+            "per line in speaking order. Source is on_screen, offscreen, phone, radio, speaker, or thought. "
+            "Use 'speaker' for a loudspeaker. Keep a single source per scene when channels change). "
+            "Also return characters (names actually visible), setting (place and story time, repeated verbatim until it changes), "
+            "new_segment (boolean), transition_out (cut or dissolve). Continue the preceding beats. "
+            "Use exactly the supplied or newly registered character names."
+        )
+    system_prompt = response + scene_contract
     user_prompt = json.dumps(payload, ensure_ascii=False)
     try:
-        rows = await ask_json(system_prompt, user_prompt)
-    except MuseChatUnavailable:
+        characters, rows = validate_workshop_script(
+            await ask_json(system_prompt, user_prompt), indexes, infer_cast
+        )
+    except (MuseChatUnavailable, MuseScriptFormatError) as error:
+        retry_prompt = system_prompt
+        if isinstance(error, MuseScriptFormatError):
+            retry_prompt += (
+                " The previous reply could not be read. Start with { and end with }. "
+                "Use the exact keys and scene numbers requested. Do not output a bare array."
+            )
         with muse_affinity_scope(uuid.uuid4().hex):
-            rows = await ask_json(system_prompt, user_prompt)
+            characters, rows = validate_workshop_script(
+                await ask_json(retry_prompt, user_prompt), indexes, infer_cast
+            )
     cast = []
     if infer_cast:
-        if not isinstance(rows, dict):
-            raise ValueError(
-                "Muse trả kịch bản mở đầu không đúng cấu trúc JSON object."
-            )
-        characters = rows.get("characters")
-        if not isinstance(characters, list):
-            raise ValueError("Muse trả hồ sơ nhân vật không hợp lệ.")
-        for character in characters[:6]:
-            if not isinstance(character, dict):
-                raise ValueError("Muse trả hồ sơ nhân vật không hợp lệ.")
-            name, description = character.get("name"), character.get("description")
-            if (
-                not isinstance(name, str)
-                or not isinstance(description, str)
-                or not name.strip()
-                or not description.strip()
-            ):
-                raise ValueError("Hồ sơ nhân vật thiếu tên hoặc mô tả.")
-            _male_hint = f"{name} {description}".casefold()
+        for idx, character in enumerate(characters):
+            name, description = character["name"], character["description"]
+            candidate_person = {"name": name, "description": description}
             _default_voice = (
                 "vi-VN-NamMinhNeural"
-                if any(
-                    kw in _male_hint
-                    for kw in (
-                        "tướng quân",
-                        "hoàng đế",
-                        "quốc vương",
-                        "nam ",
-                        "chàng ",
-                        "cậu ",
-                        "ông ",
-                        "lão ",
-                        "anh ",
-                        "bác ",
-                        "chú ",
-                        "đàn ông",
-                        "con trai",
-                    )
-                )
+                if is_male_character(candidate_person)
                 else (v.get("voice") or "vi-VN-HoaiMyNeural")
             )
-            cast.append(
-                {
-                    "id": uuid.uuid4().hex,
-                    "kind": "character",
-                    "name": name.strip()[:100],
-                    "description": description.strip()[:1500],
-                    "voice": _default_voice,
-                    "auto_cast": True,
-                }
-            )
-        rows = rows.get("scenes")
-    elif isinstance(rows, dict) and isinstance(rows.get("scenes"), list):
-        rows = rows["scenes"]
-    if not isinstance(rows, list) or len(rows) != len(indexes):
-        raise ValueError(
-            "Muse trả sai số cảnh. Có thể viết tiếp từ nhóm chưa hoàn thành."
-        )
-    normalized_indexes = []
-    for pos, r in enumerate(rows):
-        if not isinstance(r, dict):
-            raise ValueError("Dữ liệu phân cảnh không hợp lệ.")
-        raw_idx = r.get("index")
-        if isinstance(raw_idx, str) and raw_idx.strip().isdigit():
-            raw_idx = int(raw_idx.strip())
-            r["index"] = raw_idx
-        normalized_indexes.append(raw_idx)
-    if normalized_indexes != indexes:
-        raise ValueError(
-            "Muse trả sai số cảnh. Có thể viết tiếp từ nhóm chưa hoàn thành."
-        )
-    for r in rows:
-        for k in ("title", "prompt", "voiceover"):
-            if not isinstance(r.get(k), str) or not 0 < len(r[k].strip()) <= 3000:
-                raise ValueError("Kịch bản trả về thiếu tiêu đề, prompt hoặc lời kể.")
-    if infer_cast:
+            entry = {
+                "id": uuid.uuid4().hex,
+                "kind": "character",
+                "name": name.strip()[:100],
+                "description": description.strip()[:1500],
+                "voice": _default_voice,
+                "auto_cast": True,
+            }
+            if dialogue_only:
+                entry["muse_voice"] = default_muse_voice_for_character(entry, idx)
+            cast.append(entry)
         v["cast"] = cast
-    registered_aliases = {
-        str(alias).strip().casefold()
-        for c in v.get("cast", [])
-        if c.get("kind", "character") == "character"
-        for alias in (c.get("id"), c.get("name"), *(c.get("aliases") or []))
-        if alias
-    }
     for r in rows:
         target = selected_scene(v, r["index"])
-        names = r.get("characters", [])
-        if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
-            raise ValueError("Danh sách nhân vật của cảnh không hợp lệ.")
-        names = [
-            n.strip()
-            for n in names
-            if n.strip() and n.strip().casefold() in registered_aliases
-        ]
+        names = []
+        for raw_name in r.get("characters", []):
+            matched = _match_cast_speaker(raw_name, v.get("cast", []))
+            if matched and matched not in names:
+                names.append(matched)
         raw_dialogue = str(r.get("dialogue") or "").strip()[:3000]
         clean_dialogue = ""
         if raw_dialogue:
@@ -720,12 +823,30 @@ async def write_beats(v, indexes):
                 dl = dl.strip()
                 if not dl:
                     continue
-                _, sep, _ = dl.partition(":")
+                speaker_part, sep, text_part = dl.partition(":")
                 if not sep:
                     continue
+                source_match = re.fullmatch(
+                    r"(.+?)\s*(\[[a-z_]+\])\s*", speaker_part, re.I
+                )
+                base_speaker = (
+                    source_match[1].strip() if source_match else speaker_part.strip()
+                )
+                canonical = _match_cast_speaker(base_speaker, v.get("cast", []))
+                if not canonical:
+                    continue
+                if source_match:
+                    bracket_part = f" {source_match[2].lower()}"
+                elif dialogue_only:
+                    bracket_part = " [on_screen]"
+                else:
+                    bracket_part = ""
+                candidate = f"{canonical}{bracket_part}: {text_part.strip()}"
                 try:
                     _, (line,) = resolve_scene_cast(
-                        {"dialogue": dl}, v.get("cast", []), require_tts_voice=False
+                        {"dialogue": candidate},
+                        v.get("cast", []),
+                        require_tts_voice=False,
                     )
                 except ValueError:
                     continue
@@ -741,7 +862,7 @@ async def write_beats(v, indexes):
             title=r["title"],
             prompt=r["prompt"],
             direction=r["prompt"],
-            voiceover=r["voiceover"],
+            voiceover="" if dialogue_only else r["voiceover"],
             dialogue=clean_dialogue,
             error=None,
         )

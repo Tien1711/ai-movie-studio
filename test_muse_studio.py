@@ -477,6 +477,44 @@ def test_ask_json_parses_browser_dom_prose_and_favicon_not_404(monkeypatch):
     assert video["scenes"][0]["dialogue"] == "Trưng Trắc [offscreen]: Ta lên đường."
 
 
+def test_workshop_retries_invalid_opening_and_keeps_dialogue_without_narration(monkeypatch):
+    import studio_workflow as workflow
+
+    scene = {
+        "index": 1,
+        "title": "Cuộn phim",
+        "prompt": "An tìm thấy cuộn phim trong tiệm ảnh.",
+        "dialogue": "An [on_screen]: Cuộn phim của mẹ?",
+        "characters": ["An"],
+    }
+    replies = iter([
+        [scene],
+        {"characters": [{"name": "An", "description": "Áo mưa vàng"}], "scenes": [scene]},
+        {"scenes": [{"index": 2, "title": "Phòng tối", "prompt": "An bật đèn.", "voiceover": ""}]},
+    ])
+    calls = []
+
+    async def ask(system, user):
+        calls.append((system, json.loads(user)))
+        return next(replies)
+
+    monkeypatch.setattr(workflow, "ask_json", ask)
+    video = {
+        "visual_style": "cinematic",
+        "workshop": {"topic": "Một phim chỉ dùng thoại nhân vật, không lời kể."},
+        "scenes": [{"index": i, "duration": 8, "prompt": "", "voiceover": ""} for i in (1, 2)],
+    }
+    asyncio.run(workflow.write_beats(video, [1]))
+    asyncio.run(workflow.write_beats(video, [2]))
+
+    assert len(calls) == 3
+    assert "Do not output a bare array" in calls[1][0]
+    assert video["cast"][0]["name"] == "An"
+    assert video["scenes"][0]["voiceover"] == video["scenes"][1]["voiceover"] == ""
+    assert video["scenes"][0]["dialogue"] == "An [on_screen]: Cuộn phim của mẹ?"
+    assert calls[2][1]["preceding_beats"][0]["dialogue"] == video["scenes"][0]["dialogue"]
+
+
 def test_draw_cast_avoids_portrait_filter_and_retries_scenic_fallback(
     tmp_path, monkeypatch
 ):
@@ -608,3 +646,133 @@ def test_studio_uses_approved_frame_when_continuity_is_unspecified():
     assert workflow.studio_opening(video, current) == ("approved.webp", "anchor")
     current["setting"] = "Sân tập — sáng"
     assert workflow.studio_opening(video, current) == ("approved.webp", "anchor")
+
+
+def test_workshop_dialogue_only_sets_native_audio_and_default_voices(tmp_path, monkeypatch):
+    store = tmp_path / "_batch_videos"
+    store.mkdir()
+    for name, path in (
+        ("BATCH_DIR", store),
+        ("QUEUE_FILE", store / "queue.json"),
+        ("QUEUE_BAK_FILE", store / "backup.json"),
+    ):
+        monkeypatch.setattr(batch, name, path)
+    monkeypatch.setattr(batch, "start_batch_worker", lambda: None)
+    monkeypatch.setattr(
+        app,
+        "load_characters",
+        lambda: [
+            {
+                "id": "luc_than",
+                "name": "Lục Thần",
+                "description": "Tổng tài vest đen, 29 tuổi",
+                "voice": "vi-VN-NamMinhNeural",
+                "avatar": "/api/uploads/luc.png",
+            },
+            {
+                "id": "an_nhien",
+                "name": "Tô An Nhiên",
+                "description": "Nữ kiến trúc sư, 25 tuổi",
+                "voice": "vi-VN-HoaiMyNeural",
+                "avatar": "/api/uploads/an.png",
+            },
+        ],
+    )
+    client = TestClient(app.app)
+    resp = client.post(
+        "/api/muse-studio/workshop",
+        json={
+            "topic": "Tổng tài ký hợp đồng nửa đêm",
+            "minutes": 1,
+            "seconds": 12,
+            "cast_ids": ["luc_than", "an_nhien"],
+            "dialogue_only": True,
+        },
+    )
+    assert resp.is_success, resp.text
+    video = batch.BATCH_MANAGER.get_video(resp.json()["id"])
+    assert video["clip_audio_mode"] == "native"
+    assert video["muse_narrator"] is None
+    assert video["include_subtitles"] is False
+    assert video["workshop"]["dialogue_only"] is True
+    by_name = {c["name"]: c for c in video["cast"]}
+    assert by_name["Lục Thần"]["muse_voice"]["voice_id"] == "avocado_v2:MAI_03"
+    assert by_name["Lục Thần"]["muse_voice"]["delivery"] == "on_screen"
+    assert by_name["Tô An Nhiên"]["muse_voice"]["voice_id"] == "avocado_v2:MAI_01"
+    assert by_name["Tô An Nhiên"]["muse_voice"]["delivery"] == "on_screen"
+
+
+def test_write_beats_dialogue_only_enforces_contract_and_normalizes_short_names(monkeypatch):
+    import studio_workflow as workflow
+
+    captured = []
+
+    async def fake_ask(system, user):
+        captured.append((system, json.loads(user)))
+        if len(captured) == 1:
+            return {
+                "scenes": [
+                    {
+                        "index": 1,
+                        "title": "Đối chất sảnh tiệc",
+                        "prompt": "Warm ballroom at night. Tô An Nhiên replies sharply in a clear young female voice.",
+                        "voiceover": "Cô bước lên nói với giọng kiên quyết.",
+                        "dialogue": "An Nhiên: Bản vẽ gốc là của tôi!",
+                        "characters": ["An Nhiên"],
+                        "setting": "Sảnh tiệc đêm",
+                    }
+                ]
+            }
+        return {
+            "characters": [
+                {"name": "Lục Thần", "description": "Tổng tài trẻ mặc vest đen"},
+                {"name": "Tô An Nhiên", "description": "Nữ kiến trúc sư blazer trắng"},
+            ],
+            "scenes": [
+                {
+                    "index": 1,
+                    "title": "Gặp gỡ dưới mưa",
+                    "prompt": "Rainy entrance. Lục Thần speaks calmly in a deep resonant male voice.",
+                    "voiceover": "Lời kể không được giữ lại.",
+                    "dialogue": "Lục Thần [on_screen]: Bản vẽ trên sân khấu là của cô phải không?",
+                    "characters": ["Lục Thần"],
+                    "setting": "Sảnh mưa đêm",
+                }
+            ],
+        }
+
+    monkeypatch.setattr(workflow, "ask_json", fake_ask)
+
+    video = {
+        "visual_style": "cinematic",
+        "workshop": {"topic": "Thương chiến hào môn", "dialogue_only": True},
+        "clip_audio_mode": "native",
+        "muse_narrator": None,
+        "cast": [
+            {"id": "luc_than", "kind": "character", "name": "Lục Thần", "description": "Tổng tài vest đen"},
+            {"id": "an_nhien", "kind": "character", "name": "Tô An Nhiên", "description": "Nữ kiến trúc sư"},
+        ],
+        "scenes": [{"index": 1, "duration": 8, "prompt": "", "voiceover": ""}],
+    }
+    asyncio.run(workflow.write_beats(video, [1]))
+    system_prompt, user_payload = captured[0]
+    assert user_payload["dialogue_only"] is True
+    assert "9-13 words" in system_prompt
+    assert "voice/tone delivery cue" in system_prompt
+    assert video["scenes"][0]["voiceover"] == ""
+    assert video["scenes"][0]["characters"] == ["Tô An Nhiên"]
+    assert video["scenes"][0]["dialogue"] == "Tô An Nhiên [on_screen]: Bản vẽ gốc là của tôi!"
+
+    inferred_video = {
+        "visual_style": "cinematic",
+        "workshop": {"topic": "Bản hợp đồng nửa đêm", "dialogue_only": True},
+        "clip_audio_mode": "native",
+        "muse_narrator": None,
+        "cast": [],
+        "scenes": [{"index": 1, "duration": 8, "prompt": "", "voiceover": ""}],
+    }
+    asyncio.run(workflow.write_beats(inferred_video, [1]))
+    inferred_by_name = {c["name"]: c for c in inferred_video["cast"]}
+    assert inferred_by_name["Lục Thần"]["muse_voice"]["voice_id"] == "avocado_v2:MAI_03"
+    assert inferred_by_name["Tô An Nhiên"]["muse_voice"]["voice_id"] == "avocado_v2:MAI_01"
+    assert inferred_video["scenes"][0]["voiceover"] == ""
