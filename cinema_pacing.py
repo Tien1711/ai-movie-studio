@@ -327,3 +327,130 @@ def audit_script_pacing(
         prev_scene = scene
 
     return warnings
+
+
+_OVERACTING_REPLACEMENTS = (
+    (r"\beyes well(?:ing)? with tears(?:\s+she refuses to shed)?\b", "eyes tighten with quiet resolve"),
+    (r"\btears (?:streaming|flowing|rolling|running)(?:\s+down[^,.;]*)?\b", "subtle glistening eyes"),
+    (r"\btears held back\b", "composed restraint"),
+    (r"\bwith(?: quiet)? tears\b", "with quiet composure"),
+    (r"\beyes wide(?:n)?(?:ed)? in (?:shock|disbelief|horror|sudden recognition)\b", "eyes tighten with quiet disbelief"),
+    (r"\bdrains pale with (?:shock(?: and injustice)?|fear)\b", "stiffens with quiet tension"),
+    (r"\bbulging(?: wide)? eyes\b", "intense focused eyes"),
+    (r"\b(?:red|swollen)(?: and swollen)? nose\b", "natural facial tone"),
+    (r"\b(?:sobbing|weeping)\b", "speaking with quiet tension"),
+    (r"\bcries out\b", "speaks firmly"),
+    (r"\bcrying\b", "quietly tense"),
+)
+
+_OUTDOOR_WEATHER_MARKERS = (
+    "ngoài sảnh",
+    "sảnh ngoài",
+    "ngoài trời",
+    "ngoài cửa",
+    "vỉa hè",
+    "thềm",
+    "mái hiên",
+    "đường phố",
+    "bên ngoài",
+    "outside",
+    "outdoor",
+    "rainy entrance",
+    "wet pavement",
+    "street",
+    "sidewalk",
+    "portico",
+    "awning",
+)
+
+_INDOOR_SETTING_MARKERS = (
+    "đại sảnh",
+    "trong sảnh",
+    "bên trong",
+    "phòng",
+    "hội trường",
+    "văn phòng",
+    "nhà hàng",
+    "khán phòng",
+    "ballroom",
+    "indoor",
+    "inside room",
+    "boardroom",
+    "office",
+    "penthouse",
+    "restaurant",
+    "studio",
+    "auditorium",
+)
+
+
+def sanitize_cinematic_expression(text: str) -> str:
+    """Replace over-the-top melodrama keywords with restrained, realistic film acting cues."""
+    cleaned = str(text or "")
+    for pattern, repl in _OVERACTING_REPLACEMENTS:
+        cleaned = re.sub(pattern, repl, cleaned, flags=re.I)
+    return re.sub(r" {2,}", " ", cleaned).strip()
+
+
+def sanitize_indoor_weather(setting: str, prompt: str) -> tuple[str, str]:
+    """Prevent outdoor weather words like rain in indoor settings from causing indoor rain."""
+    clean_setting = str(setting or "").strip()
+    clean_prompt = str(prompt or "").strip()
+    s_low = clean_setting.casefold()
+    is_indoor = any(m in s_low for m in _INDOOR_SETTING_MARKERS) and not any(
+        m in s_low for m in _OUTDOOR_WEATHER_MARKERS
+    )
+    if not is_indoor:
+        return clean_setting, clean_prompt
+
+    had_rain = bool(
+        re.search(r"(?:đêm mưa|mưa đêm|trời mưa|\brainy\b|\brain\b)", s_low)
+    )
+    if had_rain:
+        clean_setting = re.sub(
+            r",?\s*(?:đêm mưa|mưa đêm|trời mưa|rainy night|rainy|rain)\b",
+            ", buổi tối trong nhà khô ráo",
+            clean_setting,
+            flags=re.I,
+        ).strip(" ,")
+        clean_setting = re.sub(r" {2,}", " ", clean_setting)
+
+    p_low = clean_prompt.casefold()
+    if (had_rain or re.search(r"\brain\b", p_low)) and "no rain falling inside" not in p_low:
+        clean_prompt = re.sub(r"\brain-light\b", "warm chandelier light", clean_prompt, flags=re.I)
+        clean_prompt = "Dry indoor interior; NO rain falling inside the room. " + clean_prompt
+    return clean_setting, clean_prompt
+
+
+def ensure_addressed_characters(
+    dialogue: str,
+    characters: list[str],
+    cast: list[dict[str, Any]],
+) -> list[str]:
+    """Ensure any registered character explicitly greeted/addressed by name is in characters."""
+    result = list(characters or [])
+    registered = [
+        str(c["name"]).strip()
+        for c in (cast or [])
+        if c.get("kind", "character") == "character" and str(c.get("name") or "").strip()
+    ]
+    if not registered or not dialogue:
+        return result
+
+    spoken_chunks = []
+    for raw_line in str(dialogue).splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        _, sep, text = line.partition(":")
+        spoken_chunks.append((text if sep else line).casefold())
+    spoken_all = "\n".join(spoken_chunks)
+
+    for name in registered:
+        if len(result) >= 3:
+            break
+        if name in result or len(name) < 2:
+            continue
+        if re.search(rf"(?<!\w){re.escape(name.casefold())}(?!\w)", spoken_all):
+            result.append(name)
+    return result

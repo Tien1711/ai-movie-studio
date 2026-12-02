@@ -409,6 +409,8 @@ def create_workshop(req, cast, count=None):
                 "clip_audio_mode": "native",
                 "muse_narrator": None,
                 "include_subtitles": False,
+                "clip_parallel_mode": "segment_parallel",
+                "reference_mode": "chain",
             }
         )
     items = batch.BATCH_MANAGER.add_batch(

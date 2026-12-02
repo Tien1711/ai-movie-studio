@@ -24,9 +24,12 @@ import qc
 from cinema_pacing import (
     audit_script_pacing,
     compact_beat_plan,
+    ensure_addressed_characters,
     normalize_dialogue_raw,
     normalize_speaker_delivery,
     plan_beat_sheet,
+    sanitize_cinematic_expression,
+    sanitize_indoor_weather,
 )
 from consistency import (
     build_bridge_scenes_for_jumps,
@@ -714,7 +717,7 @@ async def write_beats(v, indexes):
     previous = [
         {
             key: s.get(key, "")
-            for key in ("title", "prompt", "dialogue", "voiceover", "exit_state")
+            for key in ("title", "prompt", "dialogue", "voiceover", "exit_state", "emotional_state")
         }
         for s in v["scenes"]
         if s.get("prompt") and s["index"] < indexes[0]
@@ -753,20 +756,24 @@ async def write_beats(v, indexes):
         'Return a JSON object with a single key "scenes" containing the array of requested scenes (e.g. {"scenes": [...]}). '
     )
     cinematic_rules = (
-        "CRITICAL PACING & CONTINUITY (ALL GENRES): Follow each scene's beat_role, block, and shot_scale in beat_plan "
-        "strictly (REACTION = immediate opposing reaction before any counter-move; CONFRONT_COUNTER/ESCALATION/CLIMAX_TURN = "
-        "continuous real-time escalation; BRIDGE = physical move into next setting; NEW_BLOCK_ENTRY = arrive from BRIDGE). "
-        "NEVER skip REACTION shots or cram multiple plot twists into one scene. Use Visual Baton Pass: open each scene from the "
-        "exact exit_state of the preceding scene and return a concise exit_state string describing the end pose, prop, or gaze. "
-        "Keep setting and lighting locked inside each block, changing setting only after BRIDGE into NEW_BLOCK_ENTRY (new_segment=true). "
-        "ALWAYS output dialogue as a plain string (NEVER a JSON array/list); use [on_screen] whenever the speaker is visible "
-        "in frame (including holding a microphone), and ONLY use [speaker] for an off-screen loudspeaker/intercom."
+        "CRITICAL PACING & CONTINUITY (ALL GENRES): Focus on ONE tight dramatic conflict with smooth physical steps—NEVER "
+        "cram two disconnected plots into one short film. Any prop picked up (e.g. USB, contract, weapon) MUST visibly drop "
+        "or appear in the preceding scene's exit_state first. Follow each scene's beat_role, block, and shot_scale in "
+        "beat_plan strictly (REACTION = immediate opposing reaction before any counter-move; CONFRONT_COUNTER/ESCALATION/"
+        "CLIMAX_TURN = continuous real-time escalation; BRIDGE = physical move into next setting; NEW_BLOCK_ENTRY = arrive from BRIDGE). "
+        "Use Visual Baton Pass + Continuous Emotion: open from the previous exit_state and emotional_state, return concise "
+        "exit_state and emotional_state strings, and NEVER flip expressions awkwardly (e.g. crying -> neutral -> crying). "
+        "UNDERSTATED ACTING: Forbid overacted sobbing, red swollen noses, bulging wide eyes, or screaming faces; use composed "
+        "micro-expressions and subtle glistening eyes. BLOCKING & ARCHITECTURE: Anyone greeted or called by name MUST be listed "
+        "in characters and staged visibly in frame; keep identical room/facade architecture per block, and keep interiors strictly "
+        "dry (NEVER put rain inside an indoor hall). ALWAYS output dialogue as a plain string (NEVER a JSON array/list); use "
+        "[on_screen] whenever the speaker is visible (including holding a mic), and ONLY use [speaker] for off-screen intercom/PA."
     )
     if dialogue_only:
         scene_contract = (
             "Write a continuous dialogue-driven film following the supplied creative brief, skill, and beat_plan. "
             + cinematic_rules
-            + " Each scene object in order must contain index, title, beat_role, exit_state, "
+            + " Each scene object in order must contain index, title, beat_role, exit_state, emotional_state, "
             "prompt (match the scene's shot_scale, visual action, lighting, and named characters; only an on-screen "
             "speaker moves their lips; for off-screen/device speech frame the device or silent listener. "
             "IMPORTANT: end the prompt with a concise English voice/tone delivery cue matching the speaker, e.g. "
@@ -774,22 +781,22 @@ async def write_beats(v, indexes):
             'voiceover (MUST ALWAYS be an empty string "" — NEVER write third-person narration), '
             "dialogue (REQUIRED for every speaking scene: 1 crisp Vietnamese spoken line following word_budget (e.g. 9-13 words for 8s clips), formatted "
             "strictly as a plain string 'Character Name [on_screen]: short Vietnamese spoken line' or offscreen/phone/radio/speaker/thought), "
-            "characters (1-2 names actually visible), setting (specific place and time-of-day lighting kept consistent "
-            "within each block), new_segment (boolean), transition_out (cut or dissolve). "
+            "characters (1-3 names actually visible, including anyone addressed by name), setting (specific dry indoor or outdoor "
+            "place and time-of-day lighting kept consistent within each block), new_segment (boolean), transition_out (cut or dissolve). "
             "Continue preceding_beats and use the exact registered character names."
         )
     else:
         scene_contract = (
             "Write a continuous film following the supplied creative brief, skill, and beat_plan. "
             + cinematic_rules
-            + " Each scene object in order must contain index, title, beat_role, exit_state, "
+            + " Each scene object in order must contain index, title, beat_role, exit_state, emotional_state, "
             "prompt (match the scene's shot_scale, visual action, lighting, and named characters; only an on-screen "
             "speaker moves their lips; for a device or off-screen voice, frame the device or a silent listener), "
             "voiceover (a Vietnamese third-person narrator line that fits seconds_per_scene; use an empty string "
             "when the brief excludes narration or the scene calls for character dialogue only or silence), "
             "dialogue (empty string for silent scenes, otherwise a plain string 'Character Name [source]: short spoken line' "
             "with one line per turn; source is on_screen, offscreen, phone, radio, speaker, or thought), "
-            "characters (names actually visible), setting (place and story time, repeated verbatim within the block), "
+            "characters (names actually visible, including anyone addressed by name), setting (place and story time, repeated verbatim within the block), "
             "new_segment (boolean), transition_out (cut or dissolve). Continue preceding_beats using exact character names."
         )
     system_prompt = response + scene_contract
@@ -875,22 +882,28 @@ async def write_beats(v, indexes):
                 source = f" [{line['delivery']}]" if line.get("delivery") else ""
                 valid_lines.append(f"{line['character']}{source}: {line['text']}")
             clean_dialogue = "\n".join(valid_lines)
+        names = ensure_addressed_characters(clean_dialogue, names, v.get("cast", []))
         resolve_scene_cast({"characters": names}, v.get("cast", []))
+        clean_setting, clean_prompt = sanitize_indoor_weather(
+            str(r.get("setting") or "")[:500], r["prompt"]
+        )
+        clean_prompt = sanitize_cinematic_expression(clean_prompt)
         beat_meta = beat_by_index.get(r["index"], {})
         target.update(
             characters=names,
-            setting=str(r.get("setting") or "")[:500],
+            setting=clean_setting,
             new_segment=r.get("new_segment") is True,
             transition_out="cut" if r.get("transition_out") == "cut" else "dissolve",
             title=r["title"],
-            prompt=r["prompt"],
-            direction=r["prompt"],
+            prompt=clean_prompt,
+            direction=clean_prompt,
             voiceover="" if dialogue_only else r["voiceover"],
             dialogue=clean_dialogue,
             beat_role=str(r.get("beat_role") or beat_meta.get("beat_role") or ""),
             shot_scale=str(r.get("shot_scale") or beat_meta.get("shot_scale") or ""),
             block=beat_meta.get("block"),
             exit_state=str(r.get("exit_state") or "")[:300],
+            emotional_state=str(r.get("emotional_state") or "")[:200],
             error=None,
         )
     pacing_warnings = audit_script_pacing(v["scenes"], seconds_per_scene)
@@ -1136,9 +1149,18 @@ async def produce(v, s, action, work, progress):
         identities = "\n".join(
             f"{c['name']}: {media.character_block_of(c)}" for c in cast
         )
-        setting_txt = (s.get("setting") or "").strip()
+        setting_txt, shot_prompt = sanitize_indoor_weather(
+            (s.get("setting") or "").strip(), s["prompt"]
+        )
+        shot_prompt = sanitize_cinematic_expression(shot_prompt)
+        acting_guard = (
+            " Natural understated film acting, realistic facial proportions, "
+            "no exaggerated crying, no red swollen nose, no bulging eyes."
+            if v.get("visual_style") == "cinematic"
+            else ""
+        )
         setting_lead = f"Setting & lighting continuity: {setting_txt}. " if setting_txt else ""
-        prompt = f"Cinematic film scene stillframe. {setting_lead}{s['prompt']}\n{identities}\n{style}\n{setting_txt}\n{guide}"
+        prompt = f"Cinematic film scene stillframe. {setting_lead}{shot_prompt}{acting_guard}\n{identities}\n{style}\n{setting_txt}\n{guide}"
         _, base, key = batch.muse_connection(batch.active_muse_provider())
         try:
             await media.generate_keyframe_image(
@@ -1148,13 +1170,15 @@ async def produce(v, s, action, work, progress):
             if batch._BatchCancellation(vid).is_set():
                 raise asyncio.CancelledError()
             progress(idx, "Làm mềm mô tả cảnh để tạo lại ảnh mở đầu")
-            safe_action = sanitize_visual_traits(s["prompt"], aggressive=True)
+            safe_action = sanitize_cinematic_expression(
+                sanitize_visual_traits(shot_prompt, aggressive=True)
+            )
             safe_identities = "\n".join(
                 f"{c['name']}: {sanitize_visual_traits(media.character_block_of(c), aggressive=False)}"
                 for c in cast
             )
             prompt = (
-                f"Cinematic wide-medium storytelling frame. {setting_lead}{safe_action}\n"
+                f"Cinematic wide-medium storytelling frame. {setting_lead}{safe_action}{acting_guard}\n"
                 f"{safe_identities}\n{style}\n{setting_txt}\n{guide}"
             )
             with muse_affinity_scope(uuid.uuid4().hex):
@@ -1321,8 +1345,16 @@ async def produce(v, s, action, work, progress):
             setting = v.get("comic_settings", {}).get((s.get("setting") or "").casefold())
             if setting:
                 world = f"Setting {setting['name']}: {setting['colors']}"
+        clip_setting, clip_prompt = sanitize_indoor_weather(
+            (s.get("setting") or "").strip(), s.get("prompt") or ""
+        )
+        clip_prompt = sanitize_cinematic_expression(clip_prompt)
+        if v.get("visual_style") == "cinematic" and "no exaggerated crying" not in clip_prompt.casefold():
+            clip_prompt = clip_prompt + " Natural understated film acting, realistic facial expressions, no exaggerated crying or bulging eyes."
         shot = {
             **s,
+            "setting": clip_setting,
+            "prompt": clip_prompt,
             "world_description": world,
             "approved_frame": first or "",
             "raw_studio": True,

@@ -2,10 +2,13 @@
 
 from cinema_pacing import (
     audit_script_pacing,
+    ensure_addressed_characters,
     normalize_dialogue_raw,
     normalize_speaker_delivery,
     partition_blocks,
     plan_beat_sheet,
+    sanitize_cinematic_expression,
+    sanitize_indoor_weather,
     word_budget_for_seconds,
 )
 
@@ -126,3 +129,41 @@ def test_audit_script_pacing_flags_jumps_monologues_and_long_dialogue():
     assert "Đổi toàn bộ nhân vật" in joined
     assert "khá dài cho 8s" in joined
     assert "nói liên tiếp nhiều cảnh" in joined
+
+
+def test_v3_acting_indoor_weather_and_addressed_character_guards():
+    cleaned = sanitize_cinematic_expression(
+        "Eyes welling with tears she refuses to shed, drains pale with shock, red swollen nose, cries out loudly."
+    )
+    assert "tears" not in cleaned.casefold()
+    assert "red swollen nose" not in cleaned.casefold()
+    assert "cries out" not in cleaned.casefold()
+    assert "quiet resolve" in cleaned.casefold()
+
+    in_setting, in_prompt = sanitize_indoor_weather(
+        "Đại sảnh khách sạn 5 sao, đêm mưa, ánh đèn pha lê",
+        "Close-up inside ballroom with rain-light flickering across her face.",
+    )
+    assert "đêm mưa" not in in_setting.casefold()
+    assert "trong nhà khô ráo" in in_setting.casefold()
+    assert in_prompt.startswith("Dry indoor interior; NO rain falling inside the room.")
+    assert "rain-light" not in in_prompt.casefold()
+
+    out_setting, out_prompt = sanitize_indoor_weather(
+        "Sảnh ngoài khách sạn, đêm mưa, đèn vàng phản chiếu mặt đường ướt",
+        "Rain pours outside as he steps out of the Maybach.",
+    )
+    assert out_setting == "Sảnh ngoài khách sạn, đêm mưa, đèn vàng phản chiếu mặt đường ướt"
+    assert "NO rain falling inside" not in out_prompt
+
+    cast = [
+        {"kind": "character", "name": "Lục Thần"},
+        {"kind": "character", "name": "Chú Chu"},
+        {"kind": "character", "name": "Tô An Nhiên"},
+    ]
+    chars = ensure_addressed_characters(
+        "Lục Thần [on_screen]: Cô Tô An Nhiên? Tôi là chủ tịch Lục Thị.",
+        ["Lục Thần", "Chú Chu"],
+        cast,
+    )
+    assert chars == ["Lục Thần", "Chú Chu", "Tô An Nhiên"]

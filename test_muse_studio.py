@@ -694,6 +694,8 @@ def test_workshop_dialogue_only_sets_native_audio_and_default_voices(tmp_path, m
     assert video["clip_audio_mode"] == "native"
     assert video["muse_narrator"] is None
     assert video["include_subtitles"] is False
+    assert video["clip_parallel_mode"] == "segment_parallel"
+    assert video["reference_mode"] == "chain"
     assert video["workshop"]["dialogue_only"] is True
     by_name = {c["name"]: c for c in video["cast"]}
     assert by_name["Lục Thần"]["muse_voice"]["voice_id"] == "avocado_v2:MAI_03"
@@ -851,3 +853,49 @@ def test_write_beats_cinematic_pacing_cleans_list_dialogue_and_speaker_tag(monke
     assert video["scenes"][2]["beat_role"] == "REACTION"
     assert video["scenes"][1]["exit_state"] == "Trình Hạo cầm micro giơ bản vẽ lên cao"
     assert any("Đổi toàn bộ nhân vật" in w for w in video.get("continuity_warnings", []))
+
+
+def test_write_beats_v3_applies_guards_and_persists_emotional_state(monkeypatch):
+    import studio_workflow as workflow
+
+    async def fake_ask(system, user):
+        assert "UNDERSTATED ACTING" in system
+        assert "emotional_state" in system
+        return {
+            "scenes": [
+                {
+                    "index": 1,
+                    "title": "Lời chào dưới mưa",
+                    "beat_role": "ESTABLISH_HOOK",
+                    "exit_state": "Lục Thần tiến lại gần trước mặt Tô An Nhiên",
+                    "emotional_state": "điềm tĩnh quan sát",
+                    "prompt": "Grand ballroom indoors: tears streaming, bulging eyes, rain-light flickering across Tô An Nhiên.",
+                    "voiceover": "",
+                    "dialogue": "Lục Thần [on_screen]: Cô Tô An Nhiên? Tôi đã thấy mọi chuyện.",
+                    "characters": ["Lục Thần", "Chú Chu"],
+                    "setting": "Đại sảnh khách sạn 5 sao, đêm mưa",
+                }
+            ]
+        }
+
+    monkeypatch.setattr(workflow, "ask_json", fake_ask)
+    video = {
+        "visual_style": "cinematic",
+        "workshop": {"topic": "Tập 1/5", "dialogue_only": True},
+        "clip_audio_mode": "native",
+        "muse_narrator": None,
+        "cast": [
+            {"id": "1", "kind": "character", "name": "Lục Thần", "description": "Tổng tài"},
+            {"id": "2", "kind": "character", "name": "Chú Chu", "description": "Trợ lý"},
+            {"id": "3", "kind": "character", "name": "Tô An Nhiên", "description": "Kiến trúc sư"},
+        ],
+        "scenes": [{"index": i, "duration": 8, "prompt": "", "voiceover": ""} for i in range(1, 6)],
+    }
+    asyncio.run(workflow.write_beats(video, [1]))
+    sc = video["scenes"][0]
+    assert sc["emotional_state"] == "điềm tĩnh quan sát"
+    assert sc["characters"] == ["Lục Thần", "Chú Chu", "Tô An Nhiên"]
+    assert "trong nhà khô ráo" in sc["setting"]
+    assert sc["prompt"].startswith("Dry indoor interior; NO rain falling inside the room.")
+    assert "tears streaming" not in sc["prompt"].casefold()
+    assert "bulging eyes" not in sc["prompt"].casefold()
