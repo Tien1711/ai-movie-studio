@@ -1,0 +1,41 @@
+import { readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const workers = ['1234', '1231', 'a', '1232', '1233'];
+
+// Only emit numeric directory suffixes. A paired profile can be busy or
+// recovering while still online. Opening another copy won't help in that case.
+export function missingWorkers(cache, profiles, recovery = false) {
+  const result = [];
+  for (const name of workers) {
+    if (recovery && profiles.filter(p => p.name === name && p.online === false).length !== 1) continue;
+    if (profiles.some(p => p.name === name && p.online)) continue;
+    const matches = Object.entries(cache).filter(([folder, profile]) =>
+      /^Profile [0-9]+$/.test(folder) && profile.name === name);
+    if (matches.length === 1) result.push(matches[0][0].slice(8));
+  }
+  return result;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  const file = join(process.env.LOCALAPPDATA, 'Google', 'Chrome', 'User Data', 'Local State');
+  const cache = JSON.parse(readFileSync(file, 'utf8')).profile.info_cache;
+  const port = Number(process.env.MUSE_BROWSER_PORT || 18787);
+  let profiles = [];
+  const recovery = process.env.MUSE_RECOVER_ONLY === '1';
+  try {
+    const res = await fetch('http://127.0.0.1:' + port + '/admin/chrome-profiles', {
+      headers: { Authorization: 'Bearer ' + process.env.MUSE_BROWSER_KEY },
+      redirect: 'error', signal: AbortSignal.timeout(4000),
+    });
+    if (!res.ok) throw new Error('Gateway HTTP ' + res.status);
+    const data = await res.json();
+    if (recovery && !data.pool) process.exit(0);
+    profiles = data.profiles;
+  } catch {
+    if (recovery) process.exit(1);
+    console.error('Gateway unavailable. Starting configured Muse profiles.');
+  }
+  for (const number of missingWorkers(cache, profiles, recovery)) console.log(number);
+}

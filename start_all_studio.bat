@@ -29,6 +29,7 @@ if errorlevel 1 (
     echo       Gateway 18787 dang chay san.
 )
 
+if /I "%~1"=="production" goto production
 echo [2/3] Kiem tra va khoi dong AI Movie Studio Web Server (cong 8000)...
 powershell -NoProfile -Command "$c = Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue; if ($c) { exit 0 } else { exit 1 }"
 if errorlevel 1 (
@@ -45,6 +46,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
+start "Muse worker recovery" /min "%NODE_EXE%" --env-file=.env scripts\muse_pool_watch.mjs 8000
 set "CHROME=C:\Program Files\Google\Chrome\Application\chrome.exe"
 if not exist "%CHROME%" set "CHROME=C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"
 set "CHROME_FLAGS=--disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling --disable-features=CalculateNativeWinOcclusion"
@@ -55,4 +57,31 @@ if exist "%CHROME%" (
 ) else (
     start "" "http://127.0.0.1:8000"
 )
+endlocal
+exit /b 0
+
+:production
+set "RELEASE=E:\AI-Movie-Studio-Production"
+if not exist "%RELEASE%\app.py" (
+    echo [LOI] Khong tim thay ban Studio 8001 tai %RELEASE%
+    exit /b 1
+)
+set "PORT=8001"
+set "STUDIO_HOST=127.0.0.1"
+set "TEMP=%RELEASE%\workspace"
+set "TMP=%TEMP%"
+curl.exe -s -o NUL --max-time 5 http://127.0.0.1:8001/api/health
+if errorlevel 1 (
+    start "AI Movie Studio 8001" /min /D "%RELEASE%" "%PYTHON_EXE%" -m dotenv -f "%BASE_DIR%\.env" run --no-override -- "%PYTHON_EXE%" app.py
+    ping -n 6 127.0.0.1 >nul
+)
+start "Muse worker recovery" /min "%NODE_EXE%" --env-file=.env scripts\muse_pool_watch.mjs 8001 "%RELEASE%"
+call "%BASE_DIR%\start_muse_browsers_silent.bat"
+"%PYTHON_EXE%" scripts\check_muse_ready.py --port 8001 --wait 45
+if errorlevel 1 (
+    echo Studio chua san sang. Xem cac loi phia tren truoc khi dung phim.
+    pause
+    exit /b 1
+)
+start "" "http://127.0.0.1:8001/"
 endlocal

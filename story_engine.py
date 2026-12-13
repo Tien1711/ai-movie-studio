@@ -86,7 +86,7 @@ _VN_EN_KEYWORDS: Dict[str, str] = {
     "ruộng": "rice field", "cầu": "bridge", "giếng": "old well",
     "đàn": "musical instrument", "kiếm": "sword", "ngựa": "horse",
     "chim": "bird", "cá": "fish", "khế": "starfruit tree",
-    "vàng": "gold", "thị": "persimmon fruit", "giếng": "well",
+    "vàng": "gold", "thị": "persimmon fruit",
     "đồng": "countryside", "thành": "ancient citadel",
     "trẻ": "child", "già": "old man", "cô gái": "young woman",
     "chàng trai": "young man", "bà lão": "old woman",

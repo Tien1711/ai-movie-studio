@@ -1,9 +1,13 @@
 ﻿import { once } from 'node:events';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { createGateway } from './muse_browser_gateway.mjs';
 import { ChromeProfiles } from './chrome_profiles.mjs';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { missingWorkers } from './muse_worker_profiles.mjs';
+import { recoveryNeeded } from './muse_pool_watch.mjs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -87,6 +91,19 @@ test('health reports browser readiness and requires authorization', async () => 
     const health = await (await request('/admin/accounts')).json();
     assert.equal(health.ready, true);
     assert.equal(health.accounts.length, 1);
+  });
+});
+
+test('a long script request gets the requested 360s budget instead of a 120s cutoff', async () => {
+  const driver = new FakeBrowser();
+  driver.chat = async (_, opts) => ({ reply: String(opts.timeoutMs) });
+  await withGateway(driver, async request => {
+    for (const timeout of [35, 360, 720]) {
+      const response = await request('/v1/chat/completions', {
+        timeout, messages: [{ role: 'user', content: 'Make a short outline.' }],
+      });
+      assert.equal((await response.json()).choices[0].message.content, String(Math.min(timeout, 360) * 1000));
+    }
   });
 });
 
@@ -378,7 +395,7 @@ async function pairProfiles(request, base, count = 2) {
   for (let index = 0; index < count; index++) {
     const { code } = await (await request('/admin/chrome-profiles/pair', {})).json();
     const { id, token } = await (await call('/extension/pair', 'POST', { code, name: 'Profile ' + (index + 1) })).json();
-    accounts.push({ id, token, tab: POOL_TABS[index] });
+    accounts.push({ id, token, tab: POOL_TABS[index] ?? randomUUID() });
   }
   const poll = account => call('/extension/poll', 'POST', { tab: account.tab, ready: true, protocol: 2 }, account.token);
   const nextCommand = async (account, attempts = 100) => {
@@ -393,6 +410,20 @@ async function pairProfiles(request, base, count = 2) {
   for (const account of accounts) await poll(account);
   return { accounts, poll, nextCommand, finish, call };
 }
+
+test('one film can use all five Chrome profiles concurrently without duplicate commands', async () => {
+  await withGateway(new FakeBrowser(), async (request, base) => {
+    const { accounts, nextCommand, finish } = await pairProfiles(request, base, 5);
+    const jobs = await Promise.all(accounts.map(async (_, index) =>
+      (await request('/v1/videos', { prompt: 'Test shot ' + index, affinity: 'one_film' })).json()));
+    const commands = await Promise.all(accounts.map(account => nextCommand(account)));
+    assert.equal((await (await request('/admin/accounts')).json()).stats.busy, 5);
+    assert.equal(new Set(commands.map(command => command.id)).size, 5);
+    await Promise.all(accounts.map((account, i) =>
+      finish(account, commands[i], 'https://muse.ai/files/pool/shot' + i + '.mp4')));
+    for (const job of jobs) assert.equal((await waitTask(request, '/v1/videos/' + job.id)).status, 'completed');
+  });
+});
 
 test('pool mode runs one request per ready profile at once and queues the rest', async () => {
   await withGateway(new FakeBrowser(), async (request, base) => {
@@ -484,6 +515,66 @@ test('pool mode answers 503 right away when no paired profile is ready', async (
     assert.equal((await request('/v1/images/tasks', { prompt: 'No browser.' })).status, 503);
     assert.equal((await request('/v1/chat/completions', { messages: [{ role: 'user', content: 'Hi' }] })).status, 503);
   });
+});
+
+
+test('cold start waits for one heartbeat and deduplicates launches', async () => {
+  const profiles = new ChromeProfiles();
+  let starts = 0;
+  await withGateway(new FakeBrowser(), async (request, base) => {
+    const { accounts, nextCommand, finish } = await pairProfiles(request, base);
+    profiles.online.clear();
+    const jobs = await Promise.all(['one', 'two'].map(async prompt => {
+      const r = await request('/v1/videos', { prompt });
+      assert.equal(r.status, 202);
+      return (await r.json()).id;
+    }));
+    assert.equal(starts, 1);
+    for (const id of jobs) {
+      const command = await nextCommand(accounts[0]);
+      assert.equal(command.id, id);
+      await finish(accounts[0], command, 'https://muse.ai/files/pool/test.mp4');
+      assert.equal((await waitTask(request, '/v1/videos/' + id)).status, 'completed');
+    }
+  }, { profiles, openWorkers: () => { starts++; }, wakeWaitMs: 2000 });
+});
+
+test('restart retains queued id and payload, never resubmits dispatched jobs', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'studio-queued-'));
+  const file = join(dir, 'profiles.json');
+  let accounts, queued, uncertain;
+  await withGateway(new FakeBrowser(), async (request, base) => {
+    ({ accounts } = await pairProfiles(request, base));
+    uncertain = (await (await request('/v1/videos', {prompt:'already dispatched'})).json()).id;
+    await request('/v1/videos', {prompt:'second worker'});
+    queued = (await (await request('/v1/videos', {prompt:'still waiting'})).json()).id;
+    const records = JSON.parse(readFileSync(join(dir,'browser-submissions.json')));
+    assert.equal(records.find(job => job.id === queued).status, 'queued');
+    assert.ok(records.find(job => job.id === uncertain).dispatchedAt);
+  }, { profiles: new ChromeProfiles(file) });
+  const profiles = new ChromeProfiles(file);
+  await withGateway(new FakeBrowser(), async request => {
+    const [a] = accounts;
+    const heartbeat = {tab:a.tab,protocol:2,ready:true,resumeCapable:true};
+    assert.equal((await (await request('/v1/videos/'+uncertain)).json()).status,'failed');
+    profiles.poll(a.id, heartbeat);
+    await new Promise(resolve => setImmediate(resolve));
+    const {command} = profiles.poll(a.id, heartbeat);
+    assert.equal(command.id, queued);
+    assert.match(command.prompt,/still waiting/);
+    assert.throws(() => readFileSync(join(dir, queued+'.queued.json')), {code:'ENOENT'});
+    await profiles.finish(a.id, {id:queued, tab:a.tab,media:['https://muse.ai/files/queued.mp4']});
+    assert.equal((await waitTask(request, '/v1/videos/'+queued)).status,'completed');
+    assert.equal(profiles.poll(a.id,heartbeat).command,null);
+  }, {profiles,openWorkers:()=>{},wakeWaitMs:1500});
+});
+
+test('only Muse work should wake offline profiles', () => {
+  const pool = {pool:true,profiles:[{online:false}]};
+  for (const action of ['compose','speech','narrated','emphasis','export']) {
+    assert.equal(recoveryNeeded(pool, [{status:'running',guided:true,operation:{action}}]),false);
+  }
+  assert.equal(recoveryNeeded(pool,[{status:'running',guided:true,operation:{action:'image'}}]),true);
 });
 
 test('hung online profiles receive wake_reload on request and recover without 503', async () => {
@@ -617,4 +708,711 @@ test('async submit queues when all online profiles are hung and runs once a tab 
     await finish(accounts[0], command, 'https://muse.ai/files/pool/recovered.mp4');
     assert.equal((await waitTask(request, '/v1/videos/' + task.id)).status, 'completed');
   }, { profiles, wakeWaitMs: 3000 });
+});
+
+test('a cold idle composer refreshes on demand before leasing a new send exactly once', async () => {
+  const profiles = new ChromeProfiles();
+  const { id } = profiles.pair({ code: profiles.issueCode().code, name: 'Worker' });
+  const cold = { tab: randomUUID(), ready: true, protocol: 2, mainChat: true, availability: 'ready',
+    resumeCapable: true, refreshBeforeSend: true, blocked: false };
+  assert.deepEqual(profiles.poll(id, cold), {command: null});
+  const complete = profiles.profileDriver(id).run('A title', [], 3000);
+  assert.deepEqual(profiles.poll(id, cold), {command: null, hold: true, recover: 'wake_reload'});
+  assert.deepEqual(profiles.poll(id, cold), {command: null, hold: true});
+  assert.equal(profiles.pending.get(id).leasedTo, null);
+  const fresh = {...cold, tab: randomUUID(), refreshBeforeSend: false};
+  const { command } = profiles.poll(id, fresh);
+  assert.equal(command.prompt, 'A title');
+  profiles.begin(id, {id: command.id, tab: fresh.tab, thread: 'https://muse.ai/'});
+  assert.deepEqual(profiles.poll(id, {...fresh, activeId: command.id, refreshBeforeSend: true}), {command: null});
+  await profiles.finish(id, {id: command.id, tab: fresh.tab, reply: 'Done'});
+  assert.equal((await complete).reply, 'Done');
+  profiles.close();
+});
+
+test('a cold tab with a draft or approval never gets a refresh or lease', async () => {
+  const profiles = new ChromeProfiles();
+  const { id } = profiles.pair({ code: profiles.issueCode().code, name: 'Worker' });
+  const ready = {tab: randomUUID(), ready: true, protocol: 2, mainChat: true, resumeCapable: true};
+  profiles.poll(id, ready);
+  const complete = profiles.profileDriver(id).run('A title', [], 3000);
+  for (const availability of ['draft', 'approval_required']) {
+    assert.deepEqual(profiles.poll(id, {...ready, ready:false, blocked:true, availability,
+      needsApproval: availability === 'approval_required', refreshBeforeSend:true}), {command:null});
+  }
+  const {command} = profiles.poll(id, ready);
+  await profiles.finish(id, {id: command.id, tab: ready.tab, reply: 'Done'});
+  await complete;
+  profiles.close();
+});
+
+test('a stale document stays quarantined until the replacement document polls ready', async () => {
+  const profiles = new ChromeProfiles(undefined, undefined, { staleLeaseMs: 80 });
+  const { id } = profiles.pair({ code: profiles.issueCode().code, name: 'Worker' });
+  const tab = randomUUID();
+  const ready = { tab, ready: true, protocol: 2, mainChat: true };
+  profiles.poll(id, ready);
+  const complete = profiles.profileDriver(id).run('A clip', [], 3000, 'video');
+  const { command } = profiles.poll(id, ready);
+  assert.ok(command);
+  assert.deepEqual(profiles.poll(id, { watchdog: true }), { command: null, hold: true });
+  const result = await complete;
+  assert.match(result.error, /Tab Muse bị treo/);
+  assert.equal(result.retryable, false, 'a command already dispatched is never replayed');
+  assert.equal(profiles.readiness(id).ready, false);
+  assert.equal(profiles.poll(id, ready).recover, 'wake_reload');
+  assert.equal(profiles.readiness(id).recovering, true);
+  profiles.poll(id, { ...ready, tab: randomUUID() });
+  assert.equal(profiles.readiness(id).ready, true);
+  profiles.close();
+});
+
+test('recovery opens only paired offline workers while production is active', () => {
+  const cache = { 'Profile 13': { name: 'a' }, 'Profile 29': { name: '1232' } };
+  const pool = { pool: true, profiles: [{ name: '1232', online: false }] };
+  assert.equal(recoveryNeeded(pool, []), false);
+  assert.equal(recoveryNeeded(pool, [{ status: 'running', operation: { action: 'export' } }]), false);
+  assert.equal(recoveryNeeded(pool, [{ status: 'running', operation: { action: 'clip' } }]), true);
+  pool.profiles[0].busy = true;
+  assert.equal(recoveryNeeded(pool, []), true);
+  assert.deepEqual(missingWorkers(cache, pool.profiles, true), ['29']);
+  assert.deepEqual(missingWorkers(cache, [], true), []);
+  pool.profiles[0].online = true;
+  assert.equal(recoveryNeeded(pool, []), false);
+  assert.deepEqual(missingWorkers(cache, pool.profiles, true), []);
+});
+
+test('worker launcher uses the current five Chrome names and skips online or ambiguous profiles', () => {
+  const cache = Object.fromEntries(['a', '1230', '1231', '1234', '1232', '1233'].map(
+    (name, i) => ['Profile ' + [13, 26, 27, 28, 29, 30][i], { name }]));
+  assert.deepEqual(missingWorkers(cache, []), ['28', '27', '13', '29', '30']);
+  const online = ['a', '1231', '1232', '1233'].map(name => ({ name, online: true, ready: false }));
+  assert.deepEqual(missingWorkers(cache, online), ['28']);
+  assert.deepEqual(missingWorkers({ ...cache, 'Profile 99': { name: '1234' } }, online), []);
+});
+
+test('busy worker recovery is authenticated, single-use and confined to the idle document', async () => {
+  const profiles = new ChromeProfiles(undefined, undefined, { notReadyRecoverMs: 0, recoverCooldownMs: 0 });
+  await withGateway(new FakeBrowser(), async (request, base) => {
+    const { accounts: [account] } = await pairProfiles(request, base, 1);
+    const { id, tab } = account;
+    const path = '/admin/chrome-profiles/recover-idle';
+    const busy = { tab, protocol: 2, ready: false, blocked: true, availability: 'busy_page' };
+    assert.equal((await request(path, { id })).status, 409);
+    assert.equal(profiles.poll(id, busy).recover, undefined);
+    assert.equal((await fetch(base + path, { method: 'POST' })).status, 401);
+    assert.equal((await request(path, { id })).status, 202);
+    assert.equal(profiles.poll(id, busy).recover, 'wake_reload');
+    assert.equal(profiles.poll(id, busy).recover, undefined);
+    profiles.requireRecovery(id, tab);
+    assert.equal(profiles.poll(id, { ...busy, needsApproval: true }).recover, undefined);
+    assert.equal(profiles.poll(id, busy).recover, undefined);
+    profiles.requireRecovery(id, tab);
+    assert.equal(profiles.poll(id, { ...busy, tab: randomUUID() }).recover, undefined);
+  }, { profiles });
+});
+
+test('background recovery does not reload a tab that is waiting for approval', async () => {
+  const profiles = new ChromeProfiles(undefined, undefined, { staleLeaseMs: 80 });
+  const { id } = profiles.pair({ code: profiles.issueCode().code, name: 'Worker' });
+  const ready = { tab: randomUUID(), ready: true, protocol: 2 };
+  profiles.poll(id, ready);
+  const complete = profiles.profileDriver(id).run('A clip', [], 3000, 'video');
+  assert.ok(profiles.poll(id, ready).command);
+  profiles.poll(id, { ...ready, ready: false, needsApproval: true });
+  assert.deepEqual(await complete, { needsApproval: true });
+  profiles.requestWake();
+  assert.equal(profiles.readiness(id).ready, false);
+  assert.deepEqual(profiles.poll(id, { watchdog: true }), { command: null, hold: true });
+  profiles.poll(id, ready);
+  assert.equal(profiles.readiness(id).ready, true);
+  profiles.close();
+});
+
+test('a task that no document received is reassigned to an available profile', async () => {
+  const profiles = new ChromeProfiles(undefined, undefined, { staleLeaseMs: 100 });
+  await withGateway(new FakeBrowser(), async (request, base) => {
+    const { accounts, nextCommand, finish } = await pairProfiles(request, base, 2);
+    const submitted = await request('/v1/videos', { prompt: 'Recover a clip before dispatch' });
+    const { id } = await submitted.json();
+    const command = await nextCommand(accounts[1], 40);
+    assert.ok(command);
+    await finish(accounts[1], command, 'https://muse.ai/files/pool/after-wake.mp4');
+    assert.equal((await waitTask(request, '/v1/videos/' + id)).status, 'completed');
+    assert.equal(profiles.readiness(accounts[0].id).ready, false);
+  }, { profiles });
+});
+
+test('paired extension hands off a live unready tab to a usable tab in the same profile', async () => {
+  const link = { port: 18787, token: 'test-token', name: 'Worker' };
+  const now = Date.now();
+  const session = { museTabId: 1, lastContentPollAt: now, unreadySince: now - 6000, leasedTabId: 1 };
+  const event = () => ({ addListener() {} });
+  let onMessage;
+  const url = 'https://muse.ai/';
+  const source = readFileSync(new URL('../chrome-muse-profile/background.js', import.meta.url), 'utf8');
+  runInNewContext(source, {
+    AbortSignal,
+    fetch: async () => ({ ok: true, json: async () => ({ command: null }) }),
+    chrome: {
+      storage: {
+        local: { setAccessLevel: async () => {}, get: async () => ({ link }) },
+        session: { get: async () => ({ ...session }), set: async fields => Object.assign(session, fields) },
+      },
+      tabs: { get: async id => ({ id, url }), update: async () => {}, onRemoved: event() },
+      alarms: { get: async () => ({}), onAlarm: event() },
+      runtime: { onStartup: event(), onInstalled: event(), getURL: path => 'chrome-extension://test/' + path,
+        onMessage: { addListener: fn => { onMessage = fn; } } },
+    },
+  });
+  const poll = () => new Promise(resolve => onMessage(
+    { type: 'poll', ready: true, availability: 'ready' },
+    { frameId: 0, url, tab: { id: 2 } }, resolve,
+  ));
+  assert.equal((await poll()).data.enabled, false, 'active lease stays on its current tab');
+  session.leasedTabId = null;
+  session.protectedTabId = 1;
+  session.trackedAvailability = 'approval_required';
+  assert.equal((await poll()).data.enabled, false, 'waiting for approval stays on its current tab');
+  session.protectedTabId = null;
+  assert.equal((await poll()).data.enabled, true);
+  assert.equal(session.museTabId, 2);
+  assert.equal(session.unreadySince, null);
+});
+
+test('the extension reloads only for a newer local manifest and an idle profile', async () => {
+  const source = readFileSync(new URL('../chrome-muse-profile/background.js', import.meta.url), 'utf8');
+  const fakeEvent = { addListener() {} };
+  let onMessage, diskVersion = '1.5.20', hold = false, reloads = 0, checks = 0;
+  let now = Date.now();
+  const tab = { id: 1, url: 'https://muse.ai/' };
+  const link = { port: 18787, token: 'fixture', name: 'QA' };
+  const local = { link };
+  const session = { museTabId: tab.id };
+  const storage = object => ({
+    get: async () => ({ ...object }),
+    set: async fields => { Object.assign(object, fields); },
+  });
+  runInNewContext(source, {
+    AbortSignal, Date: { now: () => now },
+    fetch: async (url, options) => {
+      if (url === 'chrome-extension://test/manifest.json') {
+        assert.equal(options.cache, 'no-store');
+        checks++;
+        return { ok: true, json: async () => ({ version: diskVersion }) };
+      }
+      const data = JSON.parse(options.body);
+      return { ok: true, json: async () => ({ command: null, ...(data.watchdog && hold ? { hold } : {}) }) };
+    },
+    chrome: {
+      storage: { local: { ...storage(local), setAccessLevel: async () => {} }, session: storage(session) },
+      tabs: { get: async () => tab, update: async () => {}, onRemoved: fakeEvent },
+      alarms: { get: async () => ({}), onAlarm: fakeEvent },
+      runtime: { onStartup: fakeEvent, onInstalled: fakeEvent, getManifest: () => ({ version: '1.5.20' }),
+        getURL: file => 'chrome-extension://test/' + file, reload: () => { reloads++; },
+        onMessage: { addListener: fn => { onMessage = fn; } } },
+    },
+  });
+  const poll = fields => new Promise(resolve => onMessage(
+    { type: 'poll', ready: true, availability: 'ready', canUpdate: true, ...fields },
+    { frameId: 0, url: tab.url, tab }, resolve,
+  ));
+  await poll({ canUpdate: false });
+  await poll({ activeId: 'active' });
+  assert.equal(checks, 0);
+  await poll();
+  assert.equal(reloads, 0);
+  assert.equal(checks, 1);
+  diskVersion = '1.5.21';
+  now += 31000;
+  hold = true;
+  await poll();
+  assert.equal(reloads, 0);
+  now += 31000;
+  hold = false;
+  await poll();
+  assert.equal(reloads, 1);
+  assert.equal(local.localUpdate.tabId, 1);
+  now += 31000;
+  await poll();
+  assert.equal(reloads, 1, 'retry cooldown stops reload loops');
+});
+
+
+test('two missing marker checks release an unconfirmed turn without resending', async () => {
+  const profiles = new ChromeProfiles();
+  await withGateway(new FakeBrowser(), async (request, base) => {
+    const { accounts: [account] } = await pairProfiles(request, base, 1);
+    const {id} = await (await request('/v1/videos',{prompt:'Test marker'})).json();
+    const {tab} = account;
+    const poll = () => profiles.poll(account.id, {tab, ready:true, protocol:2, resumeCapable:true, extensionVersion:'1.5.30'}).command;
+    assert.equal(poll().id,id);
+    profiles.begin(account.id,{id,tab,thread:'https://muse.ai/'});
+    await profiles.finish(account.id,{id,tab,observeAgain:true});
+    for (let i=0; i<2;i++) {
+      const resume = poll();
+      assert.equal(resume.resumeThread,'https://muse.ai/');
+      assert.equal(resume.files,undefined);
+      await profiles.finish(account.id,{id,tab,observeAgain:true,markerMissing:true});
+    }
+    const result = await waitTask(request,'/v1/videos/'+id);
+    assert.equal(result.status,'failed');
+    assert.match(result.error,/hai lần/);
+    assert.equal(poll(),null);
+  },{profiles});
+});
+
+test('resuming chat after a stuck composer keeps the original generation', async () => {
+  const profiles = new ChromeProfiles();
+  await withGateway(new FakeBrowser(), async (request, base) => {
+    const { accounts: [account] } = await pairProfiles(request, base, 1);
+    const response = request('/v1/chat/completions',{ messages:[{role:'user',content:'A title'}] });
+    const {tab}=account;
+    const poll = () => profiles.poll(account.id,{tab, ready:true, protocol:2, resumeCapable:true}).command;
+    let cmd;
+    for(let i=0;i<80&&!cmd;i++) {
+      await new Promise(resolve=>setTimeout(resolve,10));
+      cmd=poll();
+    }
+    const {id}=cmd;
+    assert.equal(cmd.resumeChat,true);
+    profiles.begin(account.id,{id,tab,thread:'https://muse.ai/'});
+    await profiles.finish(account.id,{id,tab,observeAgain:true});
+    const resumed = poll();
+    assert.equal(resumed.id,id);
+    assert.equal(resumed.resumeThread,'https://muse.ai/');
+    await profiles.finish(account.id,{id,tab,reply:'Recovered title'});
+    assert.equal((await (await response).json()).choices[0].message.content,'Recovered title');
+  },{profiles});
+});
+
+test('a submitted video reconnects to the same turn after the working tab reloads', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'muse-resume-'));
+  const profiles = new ChromeProfiles(undefined, dir, { staleLeaseMs: 180 });
+  try {
+    await withGateway(new FakeBrowser(), async (request, base) => {
+      const { accounts: [account], call } = await pairProfiles(request, base, 1);
+      const send = async (path, body) => call('/extension/' + path, 'POST', body, account.token);
+      const status = { tab: account.tab, ready: true, protocol: 2, resumeCapable: true };
+      const { id } = await (await request('/v1/videos', { prompt: 'Film once and resume observation' })).json();
+      const { command } = await (await send('poll', status)).json();
+      assert.equal(command.resumeSupported, true);
+      // The response that assigned the command was lost. Polling again offers the same id.
+      assert.equal((await (await send('poll', status)).json()).command.id, command.id);
+      const job = profiles.pending.get(account.id);
+      const waitForDisconnect = async () => {
+        for (let attempt = 0; attempt < 80 && !job.reconnecting; attempt++) {
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        assert.equal(job.reconnecting, true);
+      };
+      await waitForDisconnect();
+      const replacement = { ...status, tab: randomUUID() };
+      const unsent = (await (await send('poll', replacement)).json()).command;
+      assert.equal(unsent.id, command.id);
+      assert.equal(unsent.resumeThread, undefined);
+      assert.deepEqual(unsent.files, []);
+      const before = { id: command.id, tab: replacement.tab, thread: 'https://muse.ai/' };
+      assert.equal((await send('begin', { ...before, tab: status.tab })).status, 404);
+      assert.equal((await send('begin', before)).status, 200);
+      assert.equal((await send('begin', before)).status, 200);
+      const thread = 'https://muse.ai/chat/recovery-test';
+      assert.equal((await (await send('poll', { ...replacement, activeId: command.id, activeThread: thread })).json()).command, null);
+      await waitForDisconnect();
+      assert.equal((await (await send('poll', { watchdog: true })).json()).recover, 'wake_reload');
+      const path = '/v1/videos/' + id;
+      assert.equal((await (await request(path)).json()).status, 'in_progress');
+      const tab = randomUUID();
+      const resumed = (await (await send('poll', {
+        ...status, tab, ready: false, blocked: true, availability: 'busy_page',
+      })).json()).command;
+      assert.equal(resumed.id, command.id);
+      assert.equal(resumed.resumeThread, thread);
+      assert.equal(resumed.files, undefined);
+      assert.equal((await send('begin', { ...before, tab, thread })).status, 409);
+
+      const acknowledgement = { id: resumed.id, tab, reply: 'Đã nhận lệnh — đang dựng lại clip lão quan.' };
+      const uncertain = { id: resumed.id, tab, recoverTab: true,
+        error: 'Tab Muse bị mất kết nối ("Không xác nhận là đã gửi").' };
+      assert.equal((await send('result', uncertain)).status, 200);
+      const check = (await (await send('poll', { ...status, tab })).json()).command;
+      assert.equal(check.id, resumed.id);
+      assert.equal(check.resumeThread, thread);
+      assert.equal(check.files, undefined);
+      assert.equal((await send('result', acknowledgement)).status, 200);
+      assert.equal((await (await request(path)).json()).status, 'in_progress');
+      const followup = (await (await send('poll', { ...status, tab })).json()).command;
+      assert.equal(followup.id, resumed.id);
+      assert.equal(followup.resumeThread, thread);
+      assert.equal(followup.files, undefined);
+
+      const contents = Buffer.alloc(1100, 7);
+      contents.write('ftyp', 4);
+      const chunk = { id: resumed.id, tab, offset: 0, data: contents.toString('base64') };
+      assert.equal((await send('video-chunk', { ...chunk, tab: replacement.tab })).status, 404);
+      assert.deepEqual(await (await send('video-chunk', chunk)).json(), { size: 1100 });
+      assert.deepEqual(await (await send('video-chunk', chunk)).json(), { size: 1100 });
+      const result = { id: resumed.id, tab, videoUploaded: true };
+      assert.equal((await send('result', result)).status, 200);
+      assert.equal((await send('result', result)).status, 200);
+      const final = await waitTask(request, path);
+      assert.equal(final.status, 'completed');
+      assert.deepEqual(Buffer.from(await (await request(final.video_url)).arrayBuffer()), contents);
+    }, { profiles });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('repeating a Browser submission with the same idempotency key returns its original task', async () => {
+  const driver = new FakeBrowser();
+  await withGateway(driver, async (request, base) => {
+    const requestWithKey = prompt => fetch(base + '/v1/videos', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer fixture-key', 'Content-Type': 'application/json',
+        'Idempotency-Key': 'a'.repeat(32) },
+      body: JSON.stringify({ prompt }),
+    });
+    const first = await (await requestWithKey('Render once')).json();
+    const retry = await (await requestWithKey('Render once')).json();
+    assert.equal(first.id, retry.id);
+    assert.equal((await requestWithKey('Another prompt')).status, 409);
+    assert.equal((await waitTask(request, '/v1/videos/' + first.id)).status, 'completed');
+    assert.equal(driver.sent.length, 1);
+  });
+});
+
+test('gateway restart and late media keep the original task and observe only its submitted turn', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'muse-checkpoint-'));
+  const file = join(dir, 'profiles.json');
+  let id, account;
+  const thread = 'https://muse.ai/chat/late';
+  const post = { method: 'POST', headers: { Authorization: 'Bearer fixture-key',
+    'Content-Type': 'application/json', 'Idempotency-Key': '3'.repeat(32) },
+    body: JSON.stringify({ prompt: 'One single take' }) };
+  try {
+    await withGateway(new FakeBrowser(), async (request, base) => {
+      const { accounts, call } = await pairProfiles(request, base, 1);
+      [account] = accounts;
+      id = (await (await fetch(base + '/v1/videos', post)).json()).id;
+      const poll = { tab: account.tab, ready: true, protocol: 2, resumeCapable: true };
+      const { command } = await (await call('/extension/poll', 'POST', poll, account.token)).json();
+      assert.equal(command.id, id);
+      assert.equal((await call('/extension/begin', 'POST', { id, tab: account.tab, thread }, account.token)).status, 200);
+      assert.equal(JSON.parse(readFileSync(join(dir, 'browser-submissions.json')))[0].thread, thread);
+    }, { profiles: new ChromeProfiles(file) });
+    const journal = join(dir, 'browser-submissions.json');
+    const [original] = JSON.parse(readFileSync(journal));
+    const second = { ...original, id: randomUUID(), submission: undefined, thread: thread + '-2' };
+    writeFileSync(journal, JSON.stringify([original, second]));
+    await withGateway(new FakeBrowser(), async (request, base) => {
+      const tab = randomUUID();
+      const send = async (path, body) => (await fetch(base + '/extension/' + path, {
+        method: 'POST', headers: { Authorization: 'Bearer ' + account.token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tab, ...body }),
+      })).json();
+      assert.equal((await (await fetch(base + '/v1/videos', post)).json()).id, id);
+      const poll = { ready: true, protocol: 2 };
+      assert.equal((await send('poll', poll)).command, null);
+      const legacy = { ...poll, resumeCapable: true, extensionVersion: '1.5.21' };
+      const first = (await send('poll', legacy)).command;
+      assert.equal(first.resumeThread, thread);
+      assert.equal(first.timeoutMs, 45000);
+      assert.equal((await send('result', { id, timedOut: true })).accepted, true);
+      assert.equal((await send('poll', legacy)).command, null);
+      assert.equal((await send('poll', { watchdog: true })).hold, undefined);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const { command } = await send('poll', { ...poll, resumeCapable: true });
+        assert.equal(command.id, id);
+        assert.equal(command.resumeThread, thread);
+        assert.equal(command.files, undefined);
+        if (attempt === 0) assert.equal((await send('result', { id, timedOut: true })).accepted, true);
+      }
+      const media = 'https://muse.ai/files/late/scene.mp4';
+      assert.equal((await send('result', { id, media: [media] })).accepted, true);
+      assert.equal((await waitTask(request, '/v1/videos/' + id)).url, media);
+      const next = (await send('poll', { ...poll, resumeCapable: true })).command;
+      assert.equal(next.id, second.id);
+      assert.equal(next.resumeThread, second.thread);
+      assert.equal(next.files, undefined);
+      const secondMedia = 'https://muse.ai/files/late/scene2.mp4';
+      await send('result', { id: second.id, media: [secondMedia] });
+      assert.equal((await waitTask(request, '/v1/videos/' + second.id)).url, secondMedia);
+    }, { profiles: new ChromeProfiles(file) });
+    await withGateway(new FakeBrowser(), async (request, base) => {
+      assert.equal((await (await fetch(base + '/v1/videos', post)).json()).id, id);
+      assert.equal((await (await request('/v1/videos/' + id)).json()).status, 'completed');
+    }, { profiles: new ChromeProfiles(file) });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a video acknowledgement can sit idle for 12 seconds before Muse adds the file', async () => {
+  let now = 0;
+  const user = { isConnected: true, innerText: '[Studio: scene8]', compareDocumentPosition: node => node === user ? 0 : 4 };
+  const ack = { innerText: 'Đã nhận lệnh — đang dựng lại clip lão quan. Xong tôi gửi file ngay tại đây.', querySelectorAll: () => [] };
+  const file = { innerText: 'Xong', querySelectorAll: () => [{ href: 'https://muse.ai/files/scene8.mp4' }] };
+  const context = {
+    URL, crypto: { randomUUID }, location: new URL('https://muse.ai/'),
+    Date: { now: () => now }, Node: { DOCUMENT_POSITION_FOLLOWING: 4 },
+    setTimeout(fn, ms) { now += ms; fn(); },
+    document: {
+      visibilityState: 'visible', querySelector: () => null,
+      querySelectorAll: selector => selector.endsWith('[data-message-role="user"]') ? [user]
+        : selector.endsWith('[data-message-role="assistant"]') ? (now >= 12000 ? [ack, file] : [ack]) : [],
+    },
+  };
+  const source = readFileSync(new URL('../chrome-muse-profile/muse.js', import.meta.url), 'utf8');
+  runInNewContext(source.replace('  void loop();', '  editor = () => ({}); globalThis.run = run;'), context);
+  const result = await context.run({ id: 'scene8', kind: 'video', resumeThread: context.location.href,
+    resumeSupported: true, chatMode: 'main', prompt: '', timeoutMs: 20000 });
+  assert.equal(result.media[0], 'https://muse.ai/files/scene8.mp4');
+});
+
+test('restored tab reports absent marker only after history has loaded', async () => {
+  for (const populated of [true, false]) {
+    let now = 0;
+    const user = { isConnected:true, innerText:'[Studio: other]' };
+    const context = {
+      URL, crypto:{randomUUID}, location:new URL('https://muse.ai/'),
+      Date:{now:()=>now}, Node:{DOCUMENT_POSITION_FOLLOWING:4},
+      setTimeout(fn,ms) { now+=ms; fn(); },
+      document:{
+        visibilityState:'visible',querySelector:()=>null,
+        querySelectorAll:s=>populated && s.endsWith('[data-message-role="user"]') ? [user] : [],
+      },
+    };
+    const source=readFileSync(new URL('../chrome-muse-profile/muse.js',import.meta.url),'utf8');
+    runInNewContext(source.replace('  void loop();','  editor = () => ({}); globalThis.run = run;'),context);
+    const result=await context.run({id:'missing', kind:'video', resumeThread:context.location.href,
+      resumeSupported:true, chatMode:'main',prompt:'',timeoutMs:65000});
+    assert.equal(result.markerMissing,populated);
+    assert.equal(result.observeAgain,true);
+    assert.ok(now>=60000);
+  }
+});
+
+test('a draft in the composer is kept intact', () => {
+  const {hasDraft}=composerFixture({});
+  const field={textContent:'Tin nhắn của tôi',closest:()=>({querySelector:()=>null})};
+  assert.equal(hasDraft(field),true);
+  assert.equal(field.textContent,'Tin nhắn của tôi');
+  field.textContent=' ';
+  assert.equal(hasDraft(field),false);
+  field.closest=()=>({querySelector:()=>({files:[{}]})});
+  assert.equal(hasDraft(field),true);
+});
+
+function composerFixture(document) {
+  const source = readFileSync(new URL('../chrome-muse-profile/muse.js', import.meta.url), 'utf8');
+  const context = {
+    document, URL, location: { origin: 'https://muse.ai' }, crypto: { randomUUID },
+    setTimeout, clearTimeout,
+  };
+  runInNewContext(source.replace('  void loop();',
+    '  globalThis.composer = { editor, activateEditor, composerAvailable, sendButton, prepareVideoCard, attachmentVideoSource, sendUnconfirmed, shouldRefreshTurn, hasDraft };'), context);
+  return context.composer;
+}
+
+test('stalled media gets one early observation refresh, never during approval, activity or a resume', () => {
+  const { shouldRefreshTurn } = composerFixture({});
+  const turn = { kind: 'video', resumeSupported: true, idleMs: 150000 };
+  assert.equal(shouldRefreshTurn({ ...turn, kind: 'script', idleMs: 45000 }), true);
+  assert.equal(shouldRefreshTurn({ ...turn, kind: 'script', idleMs: 44999 }), false);
+  assert.equal(shouldRefreshTurn(turn), true);
+  assert.equal(shouldRefreshTurn({ ...turn, idleMs: 149999 }), false);
+  assert.equal(shouldRefreshTurn({ ...turn, idleMs: 15000, warning: true }), true);
+  assert.equal(shouldRefreshTurn({ ...turn, kind: 'image', idleMs: 90000 }), true);
+  for (const state of [{ interacted: true }, { needsApproval: true }, { resumeThread: 'https://muse.ai/' },
+    { hasOutput: true }, { resumeSupported: false }, { kind: null }]) {
+    assert.equal(shouldRefreshTurn({ ...turn, warning: true, ...state }), false);
+  }
+});
+
+test('only a send warning in the current message is relevant', () => {
+  const { sendUnconfirmed } = composerFixture({});
+  const parentElement = { innerText: 'Không xác nhận là đã gửi' };
+  assert.equal(sendUnconfirmed({ innerText: 'A character says not confirmed yet', parentElement }), false);
+  assert.equal(sendUnconfirmed({ innerText: 'Scene 1\nKhông xác nhận là đã gửi' }), true);
+  assert.equal(sendUnconfirmed({ innerText: 'Scene 1\nFailed to send.' }), true);
+});
+
+test('the visible Muse placeholder is ready and hydrates before text can be entered', async () => {
+  let hydrated = false;
+  const visible = () => [{}];
+  const placeholder = {
+    getClientRects: visible, getAttribute: () => null,
+    matches: selector => selector === '[data-hatch-composer-prehydration-input]',
+    focus() {}, click() { hydrated = true; },
+  };
+  const editor = {
+    getClientRects: visible, getAttribute: () => null, matches: () => false, isContentEditable: true,
+    closest: selector => selector.includes('[data-hatch-composer-root]') ? {} : null,
+  };
+  const composer = composerFixture({
+    querySelectorAll: selector => selector === '[data-hatch-composer-prehydration-input]'
+      ? (hydrated ? [] : [placeholder]) : (hydrated ? [editor] : []),
+  });
+  assert.equal(composer.editor(), null);
+  assert.equal(composer.composerAvailable(), placeholder);
+  assert.equal(await composer.activateEditor(Date.now() + 100), editor);
+});
+
+test('a Vietnamese chat field outside the old root wins over global search and scopes send', () => {
+  const field = (label, parent = null) => ({
+    getClientRects: () => [{}], closest: () => null, matches: () => false, isContentEditable: true, parentElement: parent,
+    getAttribute: attr => attr === 'placeholder' ? label : null,
+  });
+  const button = label => ({
+    getClientRects: () => [{}], matches: () => false, dataset: {},
+    getAttribute: attr => attr === 'aria-label' ? label : null,
+  });
+  const microphone = button('Giọng nói');
+  const send = button('Gửi tin nhắn');
+  let buttons = [microphone];
+  const panel = {
+    matches: () => false, parentElement: null,
+    querySelector: selector => selector.includes('input[type="file"]') ? {} : null,
+    querySelectorAll: () => buttons,
+  };
+  const search = field('Tìm kiếm');
+  const editor = field('Nhắn tin', panel);
+  const composer = composerFixture({ querySelectorAll: () => [search, editor] });
+  assert.equal(composer.editor(), editor);
+  assert.equal(composer.sendButton(), null);
+  buttons = [microphone, send];
+  assert.equal(composer.sendButton(), send);
+});
+
+test('Muse can write into an editable field that still carries the prehydration marker', async () => {
+  const textarea = {
+    getClientRects: () => [{}], getAttribute: () => null,
+    matches: selector => selector.includes('textarea'),
+    closest: selector => selector.includes('[data-hatch-composer-prehydration-input]') ? textarea : null,
+  };
+  const composer = composerFixture({ querySelectorAll: () => [textarea] });
+  assert.equal(await composer.activateEditor(Date.now() + 100), textarea);
+});
+
+test('a late play button activates just once on the observed attachment', () => {
+  const { prepareVideoCard } = composerFixture({ querySelectorAll: () => [] });
+  const prepared = { scrolled: new WeakSet(), clicked: new WeakSet(), viewers: new WeakMap() };
+  let buttons = [], scrolls = 0, plays = 0;
+  const video = { preload: 'none' };
+  const card = { getClientRects: () => [{}], getAttribute: () => null, scrollIntoView() { scrolls++; }, querySelector: () => video, querySelectorAll: () => buttons };
+  prepareVideoCard(card, prepared);
+  buttons = [{ getClientRects: () => [{}], getAttribute: () => 'Phát video', click() { plays++; } }];
+  prepareVideoCard(card, prepared);
+  prepareVideoCard(card, prepared);
+  assert.deepEqual([scrolls, plays, video.preload], [1, 1, 'auto']);
+});
+
+test('an attachment can deliver an MP4 download without a mounted video player', () => {
+  const { attachmentVideoSource } = composerFixture({});
+  const link = (href, filename = '', type = '') => ({ href, type, getAttribute: () => filename });
+  const stale = 'https://muse.ai/files/old.mp4';
+  const fresh = 'blob:https://muse.ai/current-scene';
+  const card = { querySelector: () => null, querySelectorAll: () => [
+    link('https://muse.ai/files/poster.png'), link('https://other.invalid/movie.mp4'),
+    link(stale), link(fresh, 'scene.mp4'),
+  ] };
+  assert.equal(attachmentVideoSource([card], new Set([stale])), fresh);
+  assert.equal(attachmentVideoSource([card], new Set([stale, fresh])), null);
+});
+
+test('a video preview opens once and binds only the viewer opened by that card', () => {
+  const dialogs = [{ getClientRects: () => [{}] }];
+  const viewer = { getClientRects: () => [{}] };
+  const { prepareVideoCard } = composerFixture({ querySelectorAll: () => dialogs });
+  const state = { scrolled: new WeakSet(), clicked: new WeakSet(), viewers: new WeakMap() };
+  let opened = 0;
+  const card = {
+    getClientRects: () => [{}], getAttribute: name => name === 'data-testid' ? 'hatch-chat-attachment-presentation-video' : null,
+    scrollIntoView() {}, querySelector: () => null, querySelectorAll: () => [],
+    click() { opened++; dialogs.push(viewer); },
+  };
+  prepareVideoCard(card, state);
+  prepareVideoCard(card, state);
+  assert.equal(opened, 1);
+  assert.equal(state.viewers.get(card)(), viewer);
+});
+
+test('a thumbnail handler can mount a matching video dialog after the click returns', () => {
+  const dialogs = [];
+  const { prepareVideoCard } = composerFixture({ querySelectorAll: () => dialogs });
+  const state = { scrolled: new WeakSet(), clicked: new WeakSet(), viewers: new WeakMap() };
+  let plays = 0;
+  const image = { currentSrc: 'blob:https://muse.ai/cover8', closest: () => null,
+    getAttribute: () => null, click() { plays++; } };
+  const card = {
+    getClientRects: () => [{}], getAttribute: key => key === 'data-testid' ? 'hatch-chat-attachment-presentation-video' : null,
+    scrollIntoView() {}, querySelector: sel => sel === 'img' ? image : null, querySelectorAll: () => [],
+    click() { assert.fail('the outer card does not own the preview action'); },
+  };
+  prepareVideoCard(card, state);
+  const dialog = poster => ({ getClientRects: () => [{}], querySelector: () => ({ poster }) });
+  dialogs.push(dialog('blob:https://muse.ai/another-cover'));
+  assert.equal(state.viewers.get(card)(), null);
+  const correct = dialog(image.currentSrc);
+  dialogs.push(correct);
+  assert.equal(state.viewers.get(card)(), correct);
+  prepareVideoCard(card, state);
+  assert.equal(plays, 1);
+});
+
+test('a detached Muse player must be newly opened, unique and outside unrelated chat turns', () => {
+  const player = (poster, owner = null) => ({ poster, isConnected: true,
+    getClientRects: () => [{}], closest: () => owner });
+  const videos = [player('cover')];
+  const { prepareVideoCard } = composerFixture({ querySelectorAll: selector => selector === 'video' ? videos : [] });
+  const state = { scrolled: new WeakSet(), clicked: new WeakSet(), viewers: new WeakMap(), portals: new WeakMap() };
+  const card = { getClientRects: () => [{}], getAttribute: key => ({
+    'data-testid': 'hatch-chat-attachment-presentation-video', 'data-hatch-video-poster': 'cover',
+  })[key], scrollIntoView() {}, querySelector: () => null, querySelectorAll: () => [], click() {} };
+  prepareVideoCard(card, state);
+  const resolve = state.portals.get(card);
+  videos.push(player(''));
+  assert.equal(resolve(), null, 'the floating avatar has no matching poster');
+  videos.pop();
+  videos.push(player('cover', {}));
+  assert.equal(resolve(), null);
+  videos.push(player('wrong'));
+  assert.equal(resolve(), null);
+  const correct = player('cover');
+  videos.push(correct);
+  assert.equal(resolve(), null);
+  videos.splice(2, 1);
+  assert.equal(resolve(), correct);
+});
+
+test('the Muse avatar cannot be selected as the newly opened 16:9 player', () => {
+  const videos = [];
+  const { prepareVideoCard } = composerFixture({ querySelectorAll: selector => selector === 'video' ? videos : [] });
+  const state = { scrolled: new WeakSet(), clicked: new WeakSet(), viewers: new WeakMap(), portals: new WeakMap() };
+  const card = { getClientRects: () => [{}], getAttribute: key => ({
+    'data-testid': 'hatch-chat-attachment-presentation-video', 'data-hatch-video-wrapper': 'true',
+  })[key], scrollIntoView() {}, querySelector: () => null, querySelectorAll: () => [], click() {} };
+  prepareVideoCard(card, state);
+  const resolve = state.portals.get(card);
+  const avatar = { getClientRects: () => [{}], closest: () => null,
+    videoWidth: 480, videoHeight: 480, duration: 4.96, loop: true };
+  videos.push(avatar);
+  assert.equal(resolve(), null);
+  const actual = { ...avatar, videoWidth: 1280, videoHeight: 720, duration: 8 };
+  videos.push(actual);
+  assert.equal(resolve(), actual);
+});
+
+test('the named animated-video control inside a Muse card receives the click', () => {
+  const { prepareVideoCard } = composerFixture({ querySelectorAll: () => [] });
+  let plays = 0;
+  const control = { getClientRects: () => [{}], click() { plays++; },
+    getAttribute: key => key === 'aria-label' ? 'Mở video có hoạt ảnh canh-08.mp4' : null };
+  const card = { getClientRects: () => [{}],
+    getAttribute: key => key === 'data-testid' ? 'hatch-chat-attachment-presentation-video' : null,
+    scrollIntoView() {}, querySelector: () => null, querySelectorAll: () => [control],
+    click() { assert.fail('clicking the outer card misses the nested role=button handler'); } };
+  prepareVideoCard(card, { scrolled: new WeakSet(), clicked: new WeakSet(), viewers: new WeakMap() });
+  assert.equal(plays, 1);
 });

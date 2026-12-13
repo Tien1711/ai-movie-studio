@@ -750,15 +750,41 @@ class BatchVideoManager:
             self._recover_interrupted_jobs() if recover_on_init else 0
         )
 
+    @staticmethod
+    def _decode_queue(path):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        videos = data["videos"]
+        if not isinstance(videos, list) or not all(
+            isinstance(v, dict) and isinstance(v.get("id"), str) and v["id"]
+            for v in videos
+        ) or len({v["id"] for v in videos}) != len(videos):
+            raise ValueError(f"Hàng đợi không hợp lệ: {path.name}")
+        return videos
+
+    @staticmethod
+    def _publish(path, content):
+        temp = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+        try:
+            with temp.open("x", encoding="utf-8") as stream:
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
+            for attempt in range(7):
+                try:
+                    os.replace(temp, path)
+                    break
+                except PermissionError:
+                    if attempt == 6:
+                        raise
+                    time.sleep(0.02 * 2 ** attempt)
+        finally:
+            temp.unlink(missing_ok=True)
+
     def _ensure_storage(self):
         with _QUEUE_LOCK:
-            if not QUEUE_FILE.exists():
+            if not QUEUE_FILE.exists() and not QUEUE_BAK_FILE.exists():
                 QUEUE_FILE.parent.mkdir(parents=True, exist_ok=True)
-                initial_data = {"videos": [], "updated_at": time.time()}
-                QUEUE_FILE.write_text(json.dumps(initial_data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-                st = QUEUE_FILE.stat()
-                self._cache_sig = (str(QUEUE_FILE), st.st_mtime_ns, st.st_size)
-                self._cache_videos = []
+                self._publish(QUEUE_FILE, json.dumps({"videos": [], "updated_at": time.time()}))
 
     def _recover_interrupted_jobs(self) -> int:
         """Khôi phục các job đang dở dang 'running' thành 'queued' khi khởi động server (Point 1)."""
@@ -778,53 +804,44 @@ class BatchVideoManager:
             return recovered
 
     def _read_queue(self) -> List[Dict[str, Any]]:
-        import copy
         with _QUEUE_LOCK:
             self._ensure_storage()
             try:
                 st = QUEUE_FILE.stat()
-                sig = (str(QUEUE_FILE), st.st_mtime_ns, st.st_size)
+                sig = (str(QUEUE_FILE), st.st_mtime_ns, st.st_size, st.st_ino)
                 if sig == self._cache_sig:
                     return copy.deepcopy(self._cache_videos)
-                data = json.loads(QUEUE_FILE.read_text(encoding="utf-8"))
-                videos = data.get("videos", [])
-                self._cache_sig = sig
-                self._cache_videos = copy.deepcopy(videos)
-                return videos
-            except Exception as e:
-                logger.error("Lỗi đọc file chính batch_queue.json: %s. Thử khôi phục từ .bak...", e)
-
-            # Dự phòng file .bak nếu file chính bị lỗi do mất điện / crash giữa chừng
-            if QUEUE_BAK_FILE.exists():
+                videos = self._decode_queue(QUEUE_FILE)
+            except (FileNotFoundError, ValueError, KeyError, TypeError) as primary:
                 try:
-                    data = json.loads(QUEUE_BAK_FILE.read_text(encoding="utf-8"))
-                    logger.info("Đã khôi phục thành công danh sách hàng đợi từ file sao lưu .bak!")
-                    return data.get("videos", [])
-                except Exception as e_bak:
-                    logger.error("Lỗi đọc file dự phòng batch_queue.json.bak: %s", e_bak)
-
-            return []
+                    videos = self._decode_queue(QUEUE_BAK_FILE)
+                except (OSError, ValueError, KeyError, TypeError) as backup:
+                    raise RuntimeError(
+                        f"Không đọc được hàng đợi ({primary}) và bản sao ({backup}). "
+                        "Đã dừng ghi để bảo toàn dữ liệu."
+                    ) from backup
+                if QUEUE_FILE.exists():
+                    shutil.copyfile(QUEUE_FILE, QUEUE_FILE.with_suffix(f".{uuid.uuid4().hex}.damaged"))
+                self._publish(QUEUE_FILE, json.dumps({"videos": videos, "updated_at": time.time()}, ensure_ascii=False))
+                logger.warning("Đã phục hồi %d dự án từ bản sao hàng đợi.", len(videos))
+                st = QUEUE_FILE.stat()
+                sig = (str(QUEUE_FILE), st.st_mtime_ns, st.st_size, st.st_ino)
+            self._cache_sig = sig
+            self._cache_videos = copy.deepcopy(videos)
+            return videos
 
     def _write_queue(self, videos: List[Dict[str, Any]]):
-        """Ghi file hàng đợi nguyên tử (atomic write) thông qua file tạm, sao lưu .bak và cập nhật RAM cache."""
-        import copy
         with _QUEUE_LOCK:
             QUEUE_FILE.parent.mkdir(parents=True, exist_ok=True)
-            payload = {"videos": videos, "updated_at": time.time()}
-            content = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-            # 1. Ghi ra file tạm trước
-            tmp_file = QUEUE_FILE.with_suffix(".tmp")
-            tmp_file.write_text(content, encoding="utf-8")
-            # 2. Thay thế nguyên tử file chính
-            os.replace(tmp_file, QUEUE_FILE)
+            content = json.dumps({"videos": videos, "updated_at": time.time()}, ensure_ascii=False, separators=(",", ":"))
+            self._publish(QUEUE_FILE, content)
             st = QUEUE_FILE.stat()
-            self._cache_sig = (str(QUEUE_FILE), st.st_mtime_ns, st.st_size)
+            self._cache_sig = (str(QUEUE_FILE), st.st_mtime_ns, st.st_size, st.st_ino)
             self._cache_videos = copy.deepcopy(videos)
-            # 3. Cập nhật bản sao lưu an toàn .bak bằng copy mức hệ điều hành
             try:
-                shutil.copyfile(QUEUE_FILE, QUEUE_BAK_FILE)
-            except Exception as e:
-                logger.warning("Không thể ghi file sao lưu .bak: %s", e)
+                self._publish(QUEUE_BAK_FILE, content)
+            except OSError as error:
+                logger.warning("Không thể cập nhật bản sao hàng đợi: %s", error)
 
     def list_queue(
         self,
@@ -1390,7 +1407,7 @@ def _generate_scene_image(
     reference_image: Optional[str] = None,
 ) -> bool:
     """Tạo ảnh tĩnh cho phân cảnh qua provider Muse đang chọn."""
-    from batch_engine import generate_keyframe_image
+    from batch_engine import BrowserImagePending, BrowserImageFailure, generate_keyframe_image
     provider, base_url, api_key = muse_connection(active_muse_provider())
     if not api_key:
         logger.warning("Chưa cấu hình khóa cho provider %s, bỏ qua gọi Muse AI.", provider)
@@ -1408,6 +1425,8 @@ def _generate_scene_image(
         ))
         if out_img_path.exists() and out_img_path.stat().st_size > 1000:
             return True
+    except (BrowserImagePending, BrowserImageFailure):
+        raise
     except Exception as e:
         logger.warning("Không thể sinh ảnh Muse AI cho prompt '%s': %s", prompt[:60], e)
 
@@ -1635,6 +1654,16 @@ STORY_AMBIENCE_DIRECTION = (
 )
 
 
+def environment_only(scene):
+    """Explicit scenery shots must not inherit actor directions."""
+    if scene.get("characters") or any((scene.get(k) or "").strip() for k in ("dialogue", "voiceover")):
+        return False
+    return scene.get("environment_only") is True or bool(re.search(
+        r"\b(?:no people|no humans|no persons|unpopulated landscape|không có người)\b",
+        scene.get("prompt") or "", re.IGNORECASE,
+    ))
+
+
 async def _render_story_clip(video, scene, index, directory, destination, cancel, progress):
     import httpx
     import batch_engine
@@ -1695,12 +1724,27 @@ async def _render_story_clip(video, scene, index, directory, destination, cancel
                    "Use the reference for visual continuity. Only show characters present in this beat. "
                    f"Keep lettering and subtitles out of the generated footage. {identity_guide}"),
     }
+    if environment_only(scene):
+        shot["prompt"] = (
+            f"{scene['prompt']}\nEmpty setting only. Keep all people out of frame from beginning to end. "
+            "One continuous moving shot with natural environmental sounds only. "
+            f"No speech, music, lettering or subtitles. {identity_guide}"
+        )
     (directory / "scenes").mkdir(exist_ok=True)
+    op = video.get("operation") or {}
+    browser_args = {}
+    if provider == "browser" and video.get("guided") and op.get("action") == "clip":
+        def remember(task_id):
+            progress(index, "Đã lưu mã lượt Muse để nối lại", {"browser_task": task_id})
+        browser_args = {
+            "resume_browser_task": op.get("browser_tasks", {}).get(str(index)),
+            "on_browser_submit": remember,
+        }
     async with httpx.AsyncClient(follow_redirects=True) as client:
         result = await batch_engine.process_scene(
             client, shot, asyncio.Semaphore(1), base_url, key, str(directory), video["voice"],
             progress_cb=progress, style_locks={"style":style}, characters=cast, muse_provider=provider, cancel_event=cancel,
-            raw_only=bool(scene.get("raw_studio") or scene.get("approved_frame")))
+            raw_only=bool(scene.get("raw_studio") or scene.get("approved_frame")), **browser_args)
     if result.get("status") != "done" or result.get("tts_failed"):
         raise RuntimeError(result.get("error") or result.get("tts_error") or "Muse chưa trả clip có lời kể.")
     if cancel.is_set():

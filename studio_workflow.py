@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import uuid
 import zipfile
 from pathlib import Path
@@ -522,14 +523,22 @@ class MuseChatUnavailable(ValueError):
     """A temporary connection or capacity failure in Muse Chat."""
 
 
+BROWSER_CHAT_SECONDS = 360
+
+
+class MuseChatTimeout(MuseChatUnavailable):
+    """The script response did not arrive within the generation budget."""
+
+
 async def ask_json(system, user, reference_image=None, response_parser=parse_llm_json):
     import httpx
 
-    _, base, key = batch.muse_connection(batch.active_muse_provider())
+    provider, base, key = batch.muse_connection(batch.active_muse_provider())
+    generation_seconds = BROWSER_CHAT_SECONDS if provider == "browser" else 120
     if not key:
         raise ValueError("Chưa cấu hình khóa kết nối Muse. Kiểm tra mục Cài đặt Muse.")
     affinity = current_muse_affinity()
-    async with httpx.AsyncClient(timeout=150) as client:
+    async with httpx.AsyncClient(timeout=generation_seconds + 60) as client:
         try:
             res = await client.post(
                 f"{base}/v1/chat/completions",
@@ -538,7 +547,7 @@ async def ask_json(system, user, reference_image=None, response_parser=parse_llm
                     "model": "muse-spark",
                     **({"reference_image": reference_image} if reference_image else {}),
                     **({"affinity": affinity} if affinity else {}),
-                    "timeout": 120,
+                    "timeout": generation_seconds,
                     "messages": [
                         {"role": "system", "content": system},
                         {"role": "user", "content": user},
@@ -547,7 +556,7 @@ async def ask_json(system, user, reference_image=None, response_parser=parse_llm
             )
             res.raise_for_status()
         except httpx.TimeoutException as exc:
-            raise MuseChatUnavailable(
+            raise MuseChatTimeout(
                 "Muse phản hồi quá thời gian chờ. Hãy bấm 'Viết tiếp kịch bản' để thử lại."
             ) from exc
         except httpx.TransportError as exc:
@@ -561,6 +570,8 @@ async def ask_json(system, user, reference_image=None, response_parser=parse_llm
             except ValueError:
                 detail = ""
             error_type = MuseChatUnavailable if exc.response.status_code in (408, 429, 502, 503, 504) else ValueError
+            if exc.response.status_code in (408, 504):
+                error_type = MuseChatTimeout
             raise error_type(
                 detail
                 or f"Muse trả lỗi HTTP {exc.response.status_code}. Hãy kiểm tra tab Muse và thử lại."
@@ -806,6 +817,10 @@ async def write_beats(v, indexes):
             await ask_json(system_prompt, user_prompt), indexes, infer_cast
         )
     except (MuseChatUnavailable, MuseScriptFormatError) as error:
+        if isinstance(error, MuseChatTimeout) and len(indexes) > 1:
+            # Let the outer loop checkpoint each smaller group before starting
+            # the next one, retaining the preceding beats and inferred cast.
+            raise
         retry_prompt = system_prompt
         if isinstance(error, MuseScriptFormatError):
             retry_prompt += (
@@ -1032,6 +1047,8 @@ async def draw_cast(v, progress):
                     await media.generate_keyframe_image(
                         primary_prompt, base, key, str(source), "1:1"
                     )
+                except (media.BrowserImagePending, media.BrowserImageFailure):
+                    raise
                 except (RuntimeError, TimeoutError, ValueError, OSError) as first_err:
                     if not batch.BATCH_MANAGER.get_video(v["id"]):
                         raise asyncio.CancelledError()
@@ -1156,17 +1173,32 @@ async def produce(v, s, action, work, progress):
         acting_guard = (
             " Natural understated film acting, realistic facial proportions, "
             "no exaggerated crying, no red swollen nose, no bulging eyes."
-            if v.get("visual_style") == "cinematic"
+            if v.get("visual_style") == "cinematic" and not batch.environment_only(s)
             else ""
         )
         setting_lead = f"Setting & lighting continuity: {setting_txt}. " if setting_txt else ""
         prompt = f"Cinematic film scene stillframe. {setting_lead}{shot_prompt}{acting_guard}\n{identities}\n{style}\n{setting_txt}\n{guide}"
-        _, base, key = batch.muse_connection(batch.active_muse_provider())
+        provider, base, key = batch.muse_connection(batch.active_muse_provider())
+        op = v.get("operation") or {}
+        tracking = {}
+        if provider == "browser" and op.get("action") == "image":
+            def remember(task_id):
+                progress(idx, "Đã lưu mã ảnh Muse", {"browser_task": task_id})
+            tracking = dict(on_browser_submit=remember,
+                            resume_browser_task=op.get("browser_tasks", {}).get(str(idx)))
         try:
             await media.generate_keyframe_image(
-                prompt, base, key, str(work / "generated"), v["aspect_ratio"], ref
+                prompt, base, key, str(work / "generated"), v["aspect_ratio"], ref, **tracking
             )
-        except (RuntimeError, TimeoutError, ValueError, OSError):
+        except (media.BrowserImagePending, media.BrowserImageFailure):
+            raise
+        except (RuntimeError, TimeoutError, ValueError, OSError) as exc:
+            if provider == "browser" and not re.search(
+                r"policy|content refusal|từ chối nội dung|vi phạm nội dung|抱歉|无法直接生成|couldn.t generate",
+                str(exc), re.I,
+            ):
+                raise
+            tracking.pop("resume_browser_task", None)
             if batch._BatchCancellation(vid).is_set():
                 raise asyncio.CancelledError()
             progress(idx, "Làm mềm mô tả cảnh để tạo lại ảnh mở đầu")
@@ -1183,7 +1215,7 @@ async def produce(v, s, action, work, progress):
             )
             with muse_affinity_scope(uuid.uuid4().hex):
                 await media.generate_keyframe_image(
-                    prompt, base, key, str(work / "generated"), v["aspect_ratio"], ref
+                    prompt, base, key, str(work / "generated"), v["aspect_ratio"], ref, **tracking
                 )
         dest = new_asset(vid, "webp")
         image_to_webp(work / "generated", dest)
@@ -1193,7 +1225,7 @@ async def produce(v, s, action, work, progress):
             visual_report = await qc.evaluate_visual_consistency(
                 str(dest), ref, s.get("prompt", ""), ask_json
             )
-            if not visual_report.get("passed"):
+            if not visual_report.get("passed") and not tracking.get("resume_browser_task"):
                 progress(
                     idx,
                     f"Ảnh đạt {visual_report.get('score')}/100 — tự vẽ lại tăng độ đồng nhất",
@@ -1206,7 +1238,7 @@ async def produce(v, s, action, work, progress):
                 )
                 try:
                     await media.generate_keyframe_image(
-                        reinforced, base, key, str(retry_path), v["aspect_ratio"], ref
+                        reinforced, base, key, str(retry_path), v["aspect_ratio"], ref, **tracking
                     )
                     retry_dest = new_asset(vid, "webp")
                     image_to_webp(retry_path, retry_dest)
@@ -1349,7 +1381,8 @@ async def produce(v, s, action, work, progress):
             (s.get("setting") or "").strip(), s.get("prompt") or ""
         )
         clip_prompt = sanitize_cinematic_expression(clip_prompt)
-        if v.get("visual_style") == "cinematic" and "no exaggerated crying" not in clip_prompt.casefold():
+        if (v.get("visual_style") == "cinematic" and not batch.environment_only(s)
+                and "no exaggerated crying" not in clip_prompt.casefold()):
             clip_prompt = clip_prompt + " Natural understated film acting, realistic facial expressions, no exaggerated crying or bulging eyes."
         shot = {
             **s,
@@ -1665,7 +1698,17 @@ async def export(v, op, work, progress):
             auto_ducking=v.get("auto_ducking", True),
         )
         final = mixed
+    expected = offsets[-1] + durations[-1]
+    verification = await asyncio.to_thread(
+        qc.qc_clip, str(final), expected, width, height, composer.TARGET_FPS
+    )
+    if not verification["passed"] or verification.get("error"):
+        reasons = verification["issues"] or [verification.get("error") or "Không thể kiểm tra phim"]
+        raise ValueError("Bản ghép không đạt QC: " + ", ".join(reasons))
+    if (narrated or v.get("clip_audio_mode") == "native") and not verification.get("has_audio"):
+        raise ValueError("Bản ghép thiếu âm thanh.")
     inspection = await asyncio.to_thread(inspect_final, final)
+    inspection["checks"] = verification["checks"]
     if not batch.BATCH_MANAGER.get_video(vid):
         raise asyncio.CancelledError()
     for s, clip, duration in zip(v["scenes"], clips, durations):
@@ -1720,19 +1763,26 @@ async def image_workers(max_concurrent=12):
         return 1
 
 
-async def produce_images(video, indexes, progress, max_workers=None, on_done=None):
+async def produce_images(video, indexes, progress, max_workers=None, on_done=None, on_start=None):
     workers = max(1, int(max_workers or len(indexes) or 1))
     sem = asyncio.Semaphore(workers)
 
+    interrupted = asyncio.Event()
+
     async def draw(index):
         async with sem:
-            if batch._BatchCancellation(video["id"]).is_set():
+            if interrupted.is_set() or batch._BatchCancellation(video["id"]).is_set():
                 return None
             scene = selected_scene(video, index)
+            if on_start:
+                on_start(index)
             err = None
             try:
                 with tempfile.TemporaryDirectory(dir=directory(video["id"])) as tmp:
                     await produce(video, scene, "image", Path(tmp), progress)
+            except asyncio.CancelledError:
+                interrupted.set()
+                raise
             except Exception as error:  # noqa: BLE001 — retain success for other images
                 scene["error"] = str(error)
                 err = f"Cảnh {index}: {error}"
@@ -1975,6 +2025,8 @@ async def color_comic_panel(video, scene, work, progress):
     try:
         try:
             await media.generate_keyframe_image(prompt, url, key, str(generated), video["aspect_ratio"], reference)
+        except (media.BrowserImagePending, media.BrowserImageFailure):
+            raise
         except Exception as first_err:
             err_low = str(first_err).lower()
             is_transient = any(
@@ -1989,6 +2041,8 @@ async def color_comic_panel(video, scene, work, progress):
             progress(idx, "Tab Muse chậm phản hồi — thử vẽ lại trên trình duyệt khác")
             with muse_affinity_scope(uuid.uuid4().hex):
                 await media.generate_keyframe_image(prompt, url, key, str(generated), video["aspect_ratio"], reference)
+    except (media.BrowserImagePending, media.BrowserImageFailure):
+        raise
     except Exception as first_err:
         err_low = str(first_err).lower()
         is_refusal = any(
@@ -2010,6 +2064,8 @@ async def color_comic_panel(video, scene, work, progress):
             # Route retry to another idle profile so the previous refusal in main chat does not poison it.
             with muse_affinity_scope(uuid.uuid4().hex):
                 await media.generate_keyframe_image(soft_prompt, url, key, str(generated), video["aspect_ratio"], reference)
+        except (media.BrowserImagePending, media.BrowserImageFailure):
+            raise
         except Exception:
             # If Muse still refuses the raw cropped panel image itself (e.g. close-up flames/captive),
             # render a clean stylized manga keyframe from the softened description + character guides only.
@@ -2178,30 +2234,41 @@ async def render_comic(video, operation, work, progress):
     return await export(video, {**operation, "action": action}, work, progress)
 
 
-async def produce_clip_segments(video, segments, workers, progress):
+async def produce_clip_segments(video, segments, workers, progress, on_start=None, on_done=None):
     """Chạy song song nhiều phân đoạn clip độc lập (mỗi phân đoạn chạy tuần tự để giữ Last Frame)."""
     sem = asyncio.Semaphore(max(1, workers))
     errors: list[str] = []
     vid = video["id"]
 
+    interrupted = asyncio.Event()
+
     async def _run_segment(seg_indexes):
         async with sem:
             for idx in seg_indexes:
-                if batch._BatchCancellation(vid).is_set():
+                if interrupted.is_set() or batch._BatchCancellation(vid).is_set():
                     return
                 scene = selected_scene(video, idx)
+                if on_start:
+                    on_start(idx)
+                failure = None
                 try:
                     with tempfile.TemporaryDirectory(dir=directory(vid)) as tmp:
                         await produce(video, scene, "clip", Path(tmp), progress)
+                except asyncio.CancelledError:
+                    interrupted.set()
+                    raise
                 except Exception as error:  # noqa: BLE001 — isolate segment errors
                     scene["error"] = str(error)
-                    errors.append(f"Cảnh {idx}: {error}")
-                    if video.get("chain_fallback_mode") == "stop":
-                        break
-                finally:
+                    failure = f"Cảnh {idx}: {error}"
+                    errors.append(failure)
+                if on_done:
+                    on_done(idx, failure)
+                else:
                     batch.BATCH_MANAGER.update_video(
                         vid, {**INVALID_FINAL, "scenes": video["scenes"]}
                     )
+                if failure and video.get("chain_fallback_mode") == "stop":
+                    break
 
     await asyncio.gather(*(_run_segment(seg) for seg in segments))
     return errors
@@ -2377,8 +2444,36 @@ def run(video):
         )
         return
 
+    last_progress = -math.inf
+
+    def start_scene(idx):
+        if idx not in op["active"]:
+            op["active"].append(idx)
+            if not manager.update_video(vid, {"operation": op}):
+                raise asyncio.CancelledError()
+
+    def finish_scene(idx, error, **changes):
+        if error:
+            op["errors"].append(error)
+        for key in ("active", "pending"):
+            if idx in op[key]:
+                op[key].remove(idx)
+        if not manager.update_video(vid, {
+            **INVALID_FINAL, "operation": op, "scenes": video["scenes"], **changes,
+        }):
+            raise asyncio.CancelledError()
+
     def progress(i, message, extra=None):
-        manager.update_video(vid, {"current_step": f"Cảnh {i} · {message}"})
+        nonlocal last_progress
+        now = time.monotonic()
+        if not extra and now - last_progress < 1:
+            return
+        last_progress = now
+        change = {"current_step": f"Cảnh {i} · {message}"}
+        if extra and extra.get("browser_task"):
+            op.setdefault("browser_tasks", {})[str(i)] = extra["browser_task"]
+            change["operation"] = op
+        manager.update_video(vid, change)
 
     manager.update_video(vid, {"status": "running"})
     try:
@@ -2409,12 +2504,20 @@ def run(video):
                 },
             )
             return
-        # An interrupted provider request may already have consumed a generation.
-        # Require an explicit retry for those scenes instead of submitting twice.
+        # Only a persisted browser task may be polled after an uncertain send.
+        # Jobs waiting on a semaphore have not been dispatched and remain pending.
         if op.get("active"):
-            raise ValueError(
-                "Lượt trước bị gián đoạn. Kiểm tra cảnh đang làm và chạy lại."
-            )
+            known = op.get("browser_tasks", {})
+            resumable = op["action"] in ("clip", "image") and batch.active_muse_provider() == "browser"
+            if not resumable:
+                raise ValueError("Lượt trước bị gián đoạn. Kiểm tra cảnh đang làm và chạy lại.")
+            for idx in list(op["active"]):
+                if not known.get(str(idx)):
+                    message = "Lượt trước bị gián đoạn, chưa xác nhận gửi. Kiểm tra Muse trước khi chạy lại."
+                    selected_scene(video, idx)["error"] = message
+                    finish_scene(idx, f"Cảnh {idx}: {message}")
+            # Poll confirmed jobs first if fewer workers are available after restart.
+            op["pending"].sort(key=lambda idx: idx not in op["active"])
         if op["action"] == "portraits":
             op["active"] = ["portraits"]
             manager.update_video(vid, {"operation": op})
@@ -2437,7 +2540,6 @@ def run(video):
                 )
                 step_label = f"Đang dựng song song {len(segments)} phân đoạn ({clip_workers} luồng)"
             if clip_workers > 1 and len(segments) > 1:
-                op["active"] = list(op["pending"])
                 if not manager.update_video(
                     vid,
                     {
@@ -2446,11 +2548,9 @@ def run(video):
                     },
                 ):
                     return
-                op["errors"].extend(
-                    asyncio.run(
-                        produce_clip_segments(video, segments, clip_workers, progress)
-                    )
-                )
+                asyncio.run(produce_clip_segments(
+                    video, segments, clip_workers, progress, on_start=start_scene, on_done=finish_scene
+                ))
                 op["pending"] = []
                 op["active"] = []
                 manager.update_video(
@@ -2467,7 +2567,6 @@ def run(video):
             if img_workers > 1 and len(op["pending"]) > 1:
                 total_imgs = len(op["pending"])
                 done_imgs = 0
-                op["active"] = list(op["pending"])
                 if not manager.update_video(
                     vid,
                     {
@@ -2480,31 +2579,15 @@ def run(video):
                 def _on_image_done(done_idx, _err):
                     nonlocal done_imgs
                     done_imgs += 1
-                    if done_idx in op["pending"]:
-                        op["pending"].remove(done_idx)
-                    if done_idx in op["active"]:
-                        op["active"].remove(done_idx)
-                    manager.update_video(
-                        vid,
-                        {
-                            **INVALID_FINAL,
-                            "operation": op,
-                            "scenes": video["scenes"],
-                            "current_step": f"Đã vẽ {done_imgs}/{total_imgs} ảnh ({img_workers} luồng liên tục)",
-                        },
+                    finish_scene(
+                        done_idx, _err,
+                        current_step=f"Đã xử lý {done_imgs}/{total_imgs} ảnh ({img_workers} luồng liên tục)",
                     )
 
-                op["errors"].extend(
-                    asyncio.run(
-                        produce_images(
-                            video,
-                            list(op["pending"]),
-                            progress,
-                            max_workers=img_workers,
-                            on_done=_on_image_done,
-                        )
-                    )
-                )
+                asyncio.run(produce_images(
+                    video, list(op["pending"]), progress, max_workers=img_workers,
+                    on_done=_on_image_done, on_start=start_scene,
+                ))
                 op["pending"] = []
                 op["active"] = []
                 manager.update_video(
@@ -2525,7 +2608,7 @@ def run(video):
             if batch._BatchCancellation(vid).is_set():
                 return
             indexes = op["pending"][:chunk_size]
-            op["active"] = indexes
+            op["active"] = list(dict.fromkeys([*op.get("active", []), *indexes]))
             if not manager.update_video(
                 vid,
                 {
@@ -2553,6 +2636,14 @@ def run(video):
                             )
                         )
             except Exception as error:  # noqa: BLE001 — isolate provider failures to these scenes
+                if op["action"] == "write" and isinstance(error, MuseChatTimeout) and len(indexes) > 1:
+                    chunk_size = max(1, len(indexes) // 2)
+                    op["active"] = []
+                    manager.update_video(vid, {
+                        "operation": op,
+                        "current_step": f"Muse phản hồi chậm, đang viết lại từng nhóm {chunk_size} cảnh",
+                    })
+                    continue
                 for idx in indexes:
                     selected_scene(video, idx)["error"] = str(error)
                 op["errors"].append(f"Cảnh {indexes[0]}: {error}")
@@ -2562,7 +2653,7 @@ def run(video):
                 ):
                     break
             del op["pending"][: len(indexes)]
-            op["active"] = []
+            op["active"] = [i for i in op["active"] if i not in indexes]
             manager.update_video(
                 vid,
                 {
@@ -2578,6 +2669,7 @@ def run(video):
             {
                 **INVALID_FINAL,
                 "operation": None,
+                "last_browser_tasks": op.get("browser_tasks", {}),
                 "scenes": video["scenes"],
                 "continuity_warnings": video.get("continuity_warnings", []),
                 "status": "review",
@@ -2596,6 +2688,7 @@ def run(video):
             vid,
             {
                 "operation": None,
+                "last_browser_tasks": op.get("browser_tasks", {}),
                 "status": "review",
                 "error": str(error),
                 "current_step": "Cần kiểm tra",

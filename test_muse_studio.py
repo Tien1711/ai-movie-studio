@@ -477,6 +477,60 @@ def test_ask_json_parses_browser_dom_prose_and_favicon_not_404(monkeypatch):
     assert video["scenes"][0]["dialogue"] == "Trưng Trắc [offscreen]: Ta lên đường."
 
 
+@pytest.mark.parametrize("provider,seconds", [("browser", 360), ("muse2api", 120)])
+def test_script_timeout_matches_gateway_and_allows_response_margin(monkeypatch, provider, seconds):
+    import studio_workflow as wf
+
+    monkeypatch.setattr(batch, "muse_connection", lambda _: (provider, "https://muse.test", "fixture"))
+    def respond(request):
+        assert json.loads(request.content)["timeout"] == seconds
+        assert request.extensions["timeout"]["read"] == seconds + 60
+        return httpx.Response(504, json={"error": "timeout"})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(respond), **kw))
+    with pytest.raises(wf.MuseChatTimeout):
+        asyncio.run(wf.ask_json("system", "test"))
+
+
+def test_workshop_timeout_splits_pending_script_and_reuses_cast(monkeypatch):
+    import studio_workflow as wf
+    from types import SimpleNamespace
+
+    video = dict(id="bv_test01", visual_style="anime", workshop={"topic": "Clouds", "dialogue_only": True},
+                 scenes=[dict(index=i, duration=8, prompt="", voiceover="") for i in (1, 2, 3)],
+                 operation=dict(action="write", pending=[1, 2, 3], active=[], errors=[]))
+    calls = []
+    checkpoints = []
+
+    async def ask(_, user):
+        payload = json.loads(user)
+        ids = payload["requested_scene_numbers"]
+        calls.append(ids.copy())
+        if len(ids) > 1:
+            raise wf.MuseChatTimeout("504")
+        i = ids[0]
+        if i > 1:
+            assert payload["characters"][0]["name"] == "An"
+            assert payload["preceding_beats"][-1]["title"] == str(i-1)
+        return {"characters": [{"name": "An", "description": "Áo xanh"}],
+                "scenes": [dict(index=i, title=str(i), prompt="An đi qua cầu.", voiceover="", characters=["An"])]}
+
+    def update(_, changes):
+        video.update(changes)
+        if "scenes" in changes and video.get("operation"):
+            checkpoints.append(video["operation"]["pending"].copy())
+        return video
+
+    monkeypatch.setattr(wf, "ask_json", ask)
+    monkeypatch.setattr(wf, "prune_takes", lambda *_: None)
+    monkeypatch.setattr(batch, "BATCH_MANAGER", SimpleNamespace(update_video=update, get_video=lambda _: video))
+    wf.run(video)
+    assert calls == [[1, 2, 3], [1], [2], [3]]
+    assert checkpoints == [[2, 3], [3], []]
+    assert video["status"] == "review" and not video["error"]
+
+
 def test_workshop_retries_invalid_opening_and_keeps_dialogue_without_narration(monkeypatch):
     import studio_workflow as workflow
 

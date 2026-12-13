@@ -1,9 +1,17 @@
 import http from 'node:http';
-import { timingSafeEqual, randomUUID } from 'node:crypto';
-import { join, resolve } from 'node:path';
+import { spawn } from 'node:child_process';
+import { mkdirSync, readFileSync, renameSync, writeFileSync, rmSync } from 'node:fs';
+import { createHash, timingSafeEqual, randomUUID } from 'node:crypto';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { ChromeProfiles, RequestError } from './chrome_profiles.mjs';
 import { MEDIA_PATH, mediaExtension } from './browser_media_files.mjs';
+
+const buildHash = createHash('sha256');
+for (const name of ['muse_browser_gateway.mjs', 'chrome_profiles.mjs', 'browser_media_files.mjs', 'muse_worker_profiles.mjs']) {
+  buildHash.update(readFileSync(new URL(name, import.meta.url), 'utf8').replaceAll('\r\n', '\n'));
+}
+const gatewayBuild = buildHash.digest('hex').slice(0, 16);
 
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const MAX_BODY_BYTES = Math.ceil(MAX_IMAGE_BYTES * 4 / 3) + 128 * 1024;
@@ -126,14 +134,14 @@ async function requireBrowser(driver) {
   }
 }
 
-async function generate(driver, prompt, files, kind, mediaFiles, { chatTimeoutMs = 35000, chatMode = 'side' } = {}) {
-  await requireBrowser(driver);
+async function generate(driver, prompt, files, kind, mediaFiles, { chatTimeoutMs = 35000, chatMode = 'side', recovery } = {}) {
+  if (!recovery?.thread) await requireBrowser(driver);
   const timeoutMs = kind === 'video' ? 525000 : kind ? 105000 : chatTimeoutMs;
   let before = null;
   let result;
   const started = Date.now();
   if (driver.run) {
-    result = await driver.run(prompt, files, timeoutMs, kind);
+    result = await driver.run(prompt, files, timeoutMs, kind, recovery);
   } else {
     if (chatMode === 'main') {
       const main = await driver.openChat('https://muse.ai/');
@@ -149,6 +157,11 @@ async function generate(driver, prompt, files, kind, mediaFiles, { chatTimeoutMs
     }
   }
   if (result.needsApproval) throw new RequestError(409, 'Muse đang chờ xác nhận trong Chrome.');
+  if (result.retryable) {
+    const error = new RequestError(503, result.error);
+    error.retryable = true;
+    throw error;
+  }
   if (result.timedOut && !(kind && before)) throw new RequestError(504, 'Muse phản hồi quá thời gian chờ.');
   if (result.error) {
     const detail = String(result.error).replace(/\s+/g, ' ').trim().slice(0, 300);
@@ -200,9 +213,50 @@ async function generate(driver, prompt, files, kind, mediaFiles, { chatTimeoutMs
     : 'Muse chưa trả về tệp media của yêu cầu này.');
 }
 
-export function createGateway(driver, key, { profiles = new ChromeProfiles(), openSeparate = () => {}, wakeWaitMs = 20_000 } = {}) {
+export function createGateway(driver, key, { profiles = new ChromeProfiles(), openSeparate = () => {}, wakeWaitMs = 45_000, openWorkers = null } = {}) {
   if (!key) throw new Error('Đặt MUSE_BROWSER_KEY trước khi khởi động gateway Browser.');
   const tasks = new Map();
+  const submissions = new Map();
+  const journal = profiles.file && join(dirname(profiles.file), 'browser-submissions.json');
+  let closing = false;
+  function persist() {
+    if (!journal || closing) return;
+    const records = [...tasks.values()];
+    mkdirSync(dirname(journal), { recursive: true });
+    const tmp = journal + '.' + randomUUID() + '.tmp';
+    try {
+      writeFileSync(tmp, JSON.stringify(records), { mode: 0o600 });
+      renameSync(tmp, journal);
+    } finally {
+      rmSync(tmp, { force: true });
+    }
+  }
+  function observation(task) {
+    return { commandId: task.id, thread: task.thread, deadlineAt: task.deadlineAt, chatMode: task.chatMode,
+      replySeen: !!task.replyAt,
+      note(field) {
+        if (task[field]) return;
+        task[field] = Date.now();
+        try { persist(); } catch (error) { console.error('Muse progress:', error.message); }
+      },
+      checkpoint(thread, deadlineAt) {
+        // Persist before /extension/begin acknowledges that the tab may click Send.
+        const original = { thread: task.thread, deadlineAt: task.deadlineAt, beginAt: task.beginAt };
+        task.beginAt ??= Date.now();
+        Object.assign(task, { thread, deadlineAt });
+        try { persist(); } catch (error) { Object.assign(task, original); throw error; }
+      } };
+  }
+  function markFinished(task) {
+    task.finished = Date.now();
+    try {
+      persist();
+    } catch (error) {
+      // The in-memory result remains available. A prior submission checkpoint
+      // also remains usable after restart if the terminal write failed.
+      console.error('Không lưu được kết quả tác vụ Muse Browser:', error.message);
+    }
+  }
   const queue = [];
   const currentDriver = () => profiles.activeDriver(driver);
   // One lane per browser. In pool mode every ready Chrome profile is its own lane, so as many
@@ -211,6 +265,14 @@ export function createGateway(driver, key, { profiles = new ChromeProfiles(), op
   const isBusy = () => lanes.size > 0;
   const POOL_EMPTY = 'Mở tab Muse trong ít nhất một profile Chrome đã ghép nối.';
   let wakeDrainPromise = null;
+  let nextLaunch = 0;
+  function waitForPool() {
+    if (!profiles.onlineProfiles().length && openWorkers && Date.now() >= nextLaunch) {
+      nextLaunch = Date.now() + Math.min(wakeWaitMs, 30000);
+      try { openWorkers(); } catch (error) { console.error('Muse startup:', error.message); }
+    }
+    return profiles.waitForReady(wakeWaitMs, undefined, !!openWorkers);
+  }
 
   function ensureWakeThenDrain() {
     if (!profiles.pool || !queue.length) return;
@@ -218,13 +280,13 @@ export function createGateway(driver, key, { profiles = new ChromeProfiles(), op
       drain();
       return;
     }
-    if (!profiles.onlineProfiles().length) {
+    if (!profiles.onlineProfiles().length && !openWorkers) {
       for (const item of queue.splice(0)) item.fail(new RequestError(503, POOL_EMPTY));
       return;
     }
     profiles.requestWake();
     if (!wakeDrainPromise) {
-      wakeDrainPromise = profiles.waitForReady(wakeWaitMs).then(recovered => {
+      wakeDrainPromise = waitForPool().then(recovered => {
         wakeDrainPromise = null;
         if (recovered || profiles.readyProfiles().length) {
           drain();
@@ -239,12 +301,11 @@ export function createGateway(driver, key, { profiles = new ChromeProfiles(), op
 
   async function ensureAvailableProfile() {
     if (profiles.pool && !profiles.readyProfiles().length) {
-      if (!profiles.onlineProfiles().length) throw new RequestError(503, POOL_EMPTY);
-      const recovered = await profiles.waitForReady(wakeWaitMs);
+      const recovered = await waitForPool();
       if (!recovered) throw new RequestError(503, POOL_EMPTY);
     } else if (!profiles.pool && profiles.saved.selected) {
       const state = profiles.readiness(profiles.saved.selected);
-      if (!state.ready && state.online) await profiles.waitForReady(wakeWaitMs);
+      if (!state.ready && state.online) await profiles.waitForReady(wakeWaitMs, profiles.saved.selected);
     }
   }
 
@@ -261,8 +322,9 @@ export function createGateway(driver, key, { profiles = new ChromeProfiles(), op
 
   // Track every browser operation, including the reply read, on the lane that owns it.
   function drain() {
+    if (closing) return;
     if (profiles.pool && queue.length && !profiles.readyProfiles().length) {
-      if (!profiles.onlineProfiles().length) {
+      if (!profiles.onlineProfiles().length && !openWorkers) {
         for (const item of queue.splice(0)) item.fail(new RequestError(503, POOL_EMPTY));
       } else {
         ensureWakeThenDrain();
@@ -291,7 +353,7 @@ export function createGateway(driver, key, { profiles = new ChromeProfiles(), op
       const readyCount = profiles.readyProfiles().length;
       const onlineCount = profiles.onlineProfiles().length;
       if (readyCount < onlineCount) profiles.requestWake();
-      if (!readyCount && !onlineCount) throw new RequestError(503, POOL_EMPTY);
+      if (!readyCount && !onlineCount && !openWorkers) throw new RequestError(503, POOL_EMPTY);
     }
     const baseCount = pool ? Math.max(profiles.readyProfiles().length, profiles.onlineProfiles().length) : 0;
     const limit = pool ? POOL_PENDING_BASE + baseCount * POOL_PENDING_PER_PROFILE : MAX_PENDING;
@@ -304,39 +366,143 @@ export function createGateway(driver, key, { profiles = new ChromeProfiles(), op
     });
   }
 
-  function submit(data, kind) {
+  // Only unsent, queued requests need their payload after a restart. Never
+  // replay a request once its dispatch checkpoint has reached disk.
+  function spool(id) {
+    if (!/^[a-f0-9-]{36}$/.test(id)) throw new Error('Invalid task ID');
+    return join(dirname(journal), id + '.queued.json');
+  }
+  function forgetPayload(task) {
+    if (!journal) return;
+    try { rmSync(spool(task.id), { force: true }); }
+    catch (error) { console.error('Muse queue cleanup:', error.message); }
+  }
+  function submit(data, kind, key, restored = null) {
+    if (key !== undefined && (typeof key !== 'string' || !/^[a-f0-9]{32}$/.test(key))) {
+      throw new RequestError(422, 'Mã gửi lại tác vụ Browser không hợp lệ.');
+    }
+    const submission = key && kind + ':' + key;
+    const fingerprint = key && createHash('sha256').update(JSON.stringify(data)).digest('hex');
+    const previous = submission && submissions.get(submission);
+    if (previous && tasks.has(previous.id)) {
+      if (fingerprint !== previous.fingerprint) throw new RequestError(409, 'Yêu cầu gửi lại khác yêu cầu ban đầu.');
+      return { id: previous.id, status: tasks.get(previous.id).status };
+    }
     const prompt = mediaPrompt(data, kind);
     const files = imageAttachment(data.reference_image);
-    const id = randomUUID();
-    const chatMode = profiles.chatMode;
-    const task = { id, status: 'queued', kind, progress: null };
-    schedule(async lease => {
+    const id = restored?.id || randomUUID();
+    const chatMode = restored?.chatMode || profiles.chatMode;
+    const task = restored || { id, status: 'queued', kind, progress: null, submission, fingerprint, chatMode, queuedAt: Date.now() };
+    const run = async lease => {
+      if (closing) throw new RequestError(503, 'Gateway đang dừng.');
+      if (!profiles.pool) await ensureAvailableProfile();
       task.status = 'in_progress';
       task.progress = lease.driver.progress;
       task.account = lease.name;
-      try {
-        task.url = await generate(lease.driver, prompt, files, kind, profiles.mediaFiles, { chatMode });
-        task.status = 'completed';
-      } catch (error) {
-        task.status = 'failed';
-        task.error = error instanceof RequestError ? error.message : 'Lỗi kết nối trình duyệt Muse.';
-      } finally {
-        task.finished = Date.now();
+      task.profileId = lease.driver.profileId;
+      task.dispatchedAt = Date.now();
+      persist();
+      forgetPayload(task);
+      task.url = await generate(lease.driver, prompt, files, kind, profiles.mediaFiles, { chatMode, recovery: observation(task) });
+    };
+    const options = { affinity: affinityOf(data) };
+    let scheduled;
+    try {
+      if (journal && !restored) {
+        mkdirSync(dirname(journal), { recursive: true });
+        writeFileSync(spool(id), JSON.stringify(data), { flag: 'wx', mode: 0o600 });
       }
-    }, { affinity: affinityOf(data) }).catch(error => {
-      if (task.status === 'queued') {
-        task.status = 'failed';
-        task.error = error instanceof RequestError ? error.message : 'Lỗi kết nối trình duyệt Muse.';
-        task.finished = Date.now();
-      }
-    });
-    tasks.set(id, task);
+      tasks.set(id, task);
+      if (!restored) persist();
+      scheduled = schedule(run, options);
+    } catch (error) {
+      tasks.delete(id);
+      forgetPayload(task);
+      if (!restored) persist();
+      throw error;
+    }
+    scheduled.catch(error => {
+      // The first browser never received a command, so the same task may use a recovered or free profile.
+      if (!error.retryable || !profiles.pool) throw error;
+      task.status = 'queued';
+      task.progress = null;
+      return schedule(run, options);
+    }).then(() => {
+      task.status = 'completed';
+    }, error => {
+      task.status = 'failed';
+      task.error = error instanceof RequestError ? error.message : 'Lỗi kết nối trình duyệt Muse.';
+    }).finally(() => { markFinished(task); if (!closing) forgetPayload(task); });
+    if (submission) submissions.set(submission, { id, fingerprint });
     for (const [taskId, old] of tasks) {
       if (old.finished && (Date.now() - old.finished > TASK_TTL_MS || tasks.size > MAX_TASKS)) {
         tasks.delete(taskId);
+        if (old.submission) submissions.delete(old.submission);
       }
     }
     return { id, status: 'queued' };
+  }
+
+  const deferredRestores = new Map();
+  function restore(record) {
+    if (record.finished && Date.now() - record.finished > TASK_TTL_MS) return;
+    tasks.set(record.id, record);
+    if (record.submission) submissions.set(record.submission, { id: record.id, fingerprint: record.fingerprint });
+    if (record.finished) return;
+    if (!record.thread) {
+      if (!record.dispatchedAt && record.status === 'queued' && Date.now() - record.queuedAt < 1800000) {
+        try {
+          const data = JSON.parse(readFileSync(spool(record.id), 'utf8'));
+          if (record.fingerprint && createHash('sha256').update(JSON.stringify(data)).digest('hex') !== record.fingerprint)
+            throw new Error('Queued payload mismatch');
+          submit(data, record.kind, undefined, record);
+          return;
+        } catch (error) { console.error('Muse queue restore:', error.message); }
+      }
+      tasks.set(record.id, record);
+      forgetPayload(record);
+      Object.assign(record, { status: 'failed', finished: Date.now(), error: record.dispatchedAt
+        ? 'Gián đoạn khi chuyển lệnh. Kiểm tra Muse trước khi tạo lại.'
+        : 'Chưa gửi lệnh. Hàng đợi hết hạn hoặc không thể phục hồi.' });
+      return;
+    }
+    const profile = profiles.saved.profiles.find(item => item.id === record.profileId);
+    if (!profile || !record.thread || Date.now() >= record.deadlineAt) {
+      Object.assign(record, { status: 'failed', finished: Date.now(), error: 'Đã hết hạn hoặc profile theo dõi lượt Muse đã bị gỡ.' });
+      return;
+    }
+    const lane = profiles.pool ? profile.id : 'solo';
+    if (lanes.has(lane)) {
+      if (!deferredRestores.has(lane)) deferredRestores.set(lane, []);
+      deferredRestores.get(lane).push(record);
+      return;
+    }
+    lanes.add(lane);
+    profiles.mediaFiles.discard(record.id);
+    const driver = profiles.profileDriver(profile.id);
+    record.progress = driver.progress;
+    generate(driver, '', [], record.kind, profiles.mediaFiles, { recovery: observation(record) }).then(url => {
+      Object.assign(record, { status: 'completed', url });
+    }, error => {
+      Object.assign(record, { status: 'failed', error: error.message });
+    }).finally(() => {
+      markFinished(record);
+      lanes.delete(lane);
+      const waiting = deferredRestores.get(lane);
+      while (!closing && !lanes.has(lane) && waiting?.length) restore(waiting.shift());
+      if (!waiting?.length) deferredRestores.delete(lane);
+      drain();
+    });
+  }
+
+  if (journal) {
+    let records = [];
+    try { records = JSON.parse(readFileSync(journal, 'utf8')); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    // Reserve all observation lanes before dispatching waiting work.
+    for (const record of records) if (record.thread || record.finished) restore(record);
+    for (const record of records) if (!record.thread && !record.finished) restore(record);
+    if (records.length) persist();
   }
 
   const server = http.createServer(async (request, response) => {
@@ -345,11 +511,12 @@ export function createGateway(driver, key, { profiles = new ChromeProfiles(), op
       if (request.method === 'POST' && path === '/extension/pair') {
         return send(response, 201, profiles.pair(await jsonBody(request), !isBusy() && !queue.length));
       }
-      if (request.method === 'POST' && ['/extension/poll', '/extension/result', '/extension/video-chunk', '/extension/media-chunk'].includes(path)) {
+      if (request.method === 'POST' && ['/extension/poll', '/extension/begin', '/extension/result', '/extension/video-chunk', '/extension/media-chunk'].includes(path)) {
         const id = profiles.authenticate(request.headers.authorization);
         const data = await jsonBody(request);
         let result;
         if (path === '/extension/poll') result = profiles.poll(id, data);
+        else if (path === '/extension/begin') result = profiles.begin(id, data);
         else if (path.endsWith('-chunk')) result = await profiles.appendMedia(id, data);
         else result = await profiles.finish(id, data);
         return send(response, 200, result);
@@ -363,10 +530,15 @@ export function createGateway(driver, key, { profiles = new ChromeProfiles(), op
         return;
       }
       if (request.method === 'GET' && path === '/admin/chrome-profiles') {
-        return send(response, 200, profiles.list());
+        return send(response, 200, { ...profiles.list(), gateway_build: gatewayBuild });
       }
       if (request.method === 'POST' && path === '/admin/chrome-profiles/pair') {
         return send(response, 200, profiles.issueCode());
+      }
+      if (request.method === 'POST' && path === '/admin/chrome-profiles/recover-idle') {
+        const { id } = await jsonBody(request);
+        profiles.recoverIdleWorker(id);
+        return send(response, 202, { scheduled: true });
       }
       if (request.method === 'POST' && path === '/admin/chrome-profiles/wake') {
         profiles.requestWake();
@@ -403,7 +575,7 @@ export function createGateway(driver, key, { profiles = new ChromeProfiles(), op
               id, name, enabled: true, busy: lanes.has(id),
             }));
             return send(response, 200, {
-              accounts, stats: { total: accounts.length, busy: accounts.filter(a => a.busy).length },
+              accounts, stats: { total: accounts.length, busy: lanes.size },
               ready: accounts.length > 0, pool: true,
               error: accounts.length ? '' : POOL_EMPTY,
             });
@@ -423,7 +595,10 @@ export function createGateway(driver, key, { profiles = new ChromeProfiles(), op
         const match = /^\/v1\/(videos|images\/tasks)\/([a-f0-9-]+)$/.exec(path);
         if (match) {
           const task = tasks.get(match[2]);
-          if (task?.finished && Date.now() - task.finished > TASK_TTL_MS) tasks.delete(match[2]);
+          if (task?.finished && Date.now() - task.finished > TASK_TTL_MS) {
+            tasks.delete(match[2]);
+            if (task.submission) submissions.delete(task.submission);
+          }
           if (!tasks.has(match[2]) || task.kind !== (match[1] === 'videos' ? 'video' : 'image')) {
             throw new RequestError(404, 'Không tìm thấy task Browser.');
           }
@@ -431,6 +606,7 @@ export function createGateway(driver, key, { profiles = new ChromeProfiles(), op
           const message = status === 'in_progress' ? task.progress?.() : null;
           return send(response, 200, {
             id, status, error, url, ...(message ? { message } : {}),
+            ...(task.deadlineAt && !task.finished ? { observation_deadline: task.deadlineAt / 1000 } : {}),
             ...(task.account && status === 'in_progress' ? { account: task.account } : {}),
             ...(task.kind === 'video' && url ? { video_url: url } : {}),
           });
@@ -439,11 +615,11 @@ export function createGateway(driver, key, { profiles = new ChromeProfiles(), op
       if (request.method === 'POST') {
         if (path === '/v1/videos' || path === '/v1/images/tasks') {
           const data = await jsonBody(request);
-          return send(response, 202, submit(data, path === '/v1/videos' ? 'video' : 'image'));
+          return send(response, 202, submit(data, path === '/v1/videos' ? 'video' : 'image', request.headers['idempotency-key']));
         }
         if (path === '/v1/images/generations') {
           const data = await jsonBody(request);
-          if (data.async === true) return send(response, 202, submit(data, 'image'));
+          if (data.async === true) return send(response, 202, submit(data, 'image', request.headers['idempotency-key']));
           if (!profiles.pool && isBusy()) throw new RequestError(429, 'Muse Browser đang xử lý yêu cầu khác.');
           await ensureAvailableProfile();
           const prompt = mediaPrompt(data, 'image');
@@ -458,12 +634,15 @@ export function createGateway(driver, key, { profiles = new ChromeProfiles(), op
           const data = await jsonBody(request);
           if (!profiles.pool && isBusy()) throw new RequestError(429, 'Muse Browser đang xử lý yêu cầu khác.');
           await ensureAvailableProfile();
-          const seconds = Number.isFinite(data.timeout) ? Math.max(1, Math.min(120, data.timeout)) : 35;
+          const seconds = Number.isFinite(data.timeout) ? Math.max(1, Math.min(360, data.timeout)) : 35;
           const prompt = chatPrompt(data.messages);
           const files = imageAttachment(data.reference_image);
           // Script writing jumps the queue so it is not stuck behind a long image/video backlog.
           const content = await schedule(
-            lease => generate(lease.driver, prompt, files, null, profiles.mediaFiles, { chatTimeoutMs: seconds * 1000, chatMode: profiles.chatMode }),
+            lease => {
+              if (response.destroyed) throw new RequestError(408, 'Studio đã ngừng chờ lượt chat trong hàng đợi.');
+              return generate(lease.driver, prompt, files, null, profiles.mediaFiles, { chatTimeoutMs: seconds * 1000, chatMode: profiles.chatMode });
+            },
             { affinity: affinityOf(data), priority: true },
           );
           return send(response, 200, { choices: [{ message: { role: 'assistant', content }, finish_reason: 'stop' }] });
@@ -477,7 +656,7 @@ export function createGateway(driver, key, { profiles = new ChromeProfiles(), op
       });
     }
   });
-  server.on('close', () => profiles.close());
+  server.on('close', () => { closing = true; profiles.close(); });
   return server;
 }
 
@@ -498,7 +677,14 @@ async function main() {
       console.log(state.loggedIn ? 'Đã đăng nhập Muse.' : 'Hoàn tất đăng nhập trong Chrome.');
     }).catch(error => console.error('Không mở được Chrome:', error.message)).finally(() => { signingIn = false; });
   };
-  const server = createGateway(driver, MUSE_BROWSER_KEY, { profiles, openSeparate });
+  const openWorkers = process.platform !== 'win32' ? null : () => {
+    const child = spawn('cmd.exe', ['/d', '/c', 'start_muse_browsers_silent.bat'], {
+      cwd: fileURLToPath(new URL('../', import.meta.url)), windowsHide: true, stdio: 'ignore',
+      env: { ...process.env, MUSE_RECOVER_ONLY: '1' },
+    });
+    child.on('error', error => console.error('Muse startup:', error.message));
+  };
+  const server = createGateway(driver, MUSE_BROWSER_KEY, { profiles, openSeparate, openWorkers });
   server.on('error', error => {
     console.error('Không mở được cổng Browser:', error.message);
     process.exitCode = 1;

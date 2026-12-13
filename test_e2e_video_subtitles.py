@@ -12,7 +12,10 @@ def test_render_with_subs():
     with httpx.Client(base_url=BASE_URL, timeout=30) as client:
         # Kiểm tra xem có video đã hoàn tất sẵn trong hàng đợi để kiểm tra nhanh (fast mode) hay tạo mới
         queue_res = client.get("/api/batch-videos/queue").json()
-        completed_vids = [v for v in queue_res.get("videos", []) if v.get("status") == "completed"]
+        completed_vids = [
+            v for v in queue_res.get("videos", [])
+            if v.get("status") == "completed" and (v.get("srt_url") or v.get("include_subtitles"))
+        ]
         
         if completed_vids:
             vid_id = completed_vids[0]["id"]

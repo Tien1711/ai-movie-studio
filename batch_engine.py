@@ -32,7 +32,7 @@ from typing import List, Dict, Any, Callable, Optional, Tuple
 from urllib.parse import urljoin
 
 # ── Giới hạn / timeout (audit §1.11, §1.12, §3.6-3.8) ─────────────────────────
-from muse_connection import browser_media_headers, current_muse_affinity
+from muse_connection import browser_media_headers, current_muse_affinity, muse_connection
 from muse_voice import append_muse_speech, plan_muse_speech
 
 MAX_DOWNLOAD_BYTES = 500 * 1024 * 1024          # video tải về tối đa 500 MB
@@ -846,6 +846,8 @@ async def poll_video_task(
     scene_idx: int,
     progress_cb: Optional[Callable] = None,
     cancel_event: Optional[asyncio.Event] = None,
+    *,
+    browser_task: bool = False,
 ) -> str:
     """
     Poll trạng thái task video thích ứng & không spam API:
@@ -854,17 +856,16 @@ async def poll_video_task(
       kiểm tra mỗi lượt và raise CancelledError để dừng ngay thay vì poll
       đủ 600s.
     """
-    start_time = time.time()
-    max_wait_seconds = 600  # 10 phút tối đa (đảm bảo đủ thời gian render video AI & xoay vòng tài khoản)
-    attempt = 0
+    start_time = time.monotonic()
+    max_wait_seconds = 600
+    dispatched_after = None
     consecutive_net_errors = 0
 
-    while time.time() - start_time < max_wait_seconds:
+    while time.monotonic() - start_time < max_wait_seconds:
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError(
                 f"[Cảnh {scene_idx}] Job đã bị hủy trong lúc chờ video.")
-        attempt += 1
-        elapsed = int(time.time() - start_time)
+        elapsed = int(time.monotonic() - start_time)
 
         if elapsed < 20:
             sleep_interval = 6
@@ -874,6 +875,8 @@ async def poll_video_task(
             sleep_interval = 4
 
         await asyncio.sleep(sleep_interval)
+        if cancel_event is not None and cancel_event.is_set():
+            raise asyncio.CancelledError()
 
         try:
             res = await client.get(
@@ -888,7 +891,6 @@ async def poll_video_task(
                     f"HTTP {res.status_code} (transient)", request=res.request, response=res
                 )
             res.raise_for_status()
-            consecutive_net_errors = 0
             try:
                 data = res.json()
             except ValueError as json_err:
@@ -896,7 +898,24 @@ async def poll_video_task(
                     f"[Cảnh {scene_idx}] Muse2API trả về nội dung không phải JSON "
                     f"(HTTP {res.status_code}): {json_err}"
                 ) from json_err
+            if consecutive_net_errors and browser_task and progress_cb:
+                progress_cb(scene_idx, "Đã kết nối lại Muse, đang kiểm tra tác vụ cũ")
+            consecutive_net_errors = 0
+            deadline = data.get("observation_deadline")
             status = data.get("status", "unknown")
+            if browser_task and dispatched_after is None:
+                if status == "queued":
+                    max_wait_seconds = 1800
+                    if progress_cb:
+                        progress_cb(scene_idx, f"Đang chờ profile Muse trống ({elapsed}s)")
+                    continue
+                if status == "in_progress":
+                    dispatched_after = time.monotonic() - start_time
+                    max_wait_seconds = dispatched_after + 600
+            if isinstance(deadline, (int, float)):
+                remaining = deadline - time.time()
+                limit = (dispatched_after or 0) + 1800
+                max_wait_seconds = max(max_wait_seconds, min(limit, time.monotonic() - start_time + remaining + 30))
 
             if status in ("completed", "succeeded", "success", "done"):
                 url = data.get("video_url") or data.get("url") or ""
@@ -930,7 +949,9 @@ async def poll_video_task(
             ):
                 raise
             consecutive_net_errors += 1
-            if consecutive_net_errors >= 15:
+            if browser_task and progress_cb and (consecutive_net_errors == 1 or consecutive_net_errors % 5 == 0):
+                progress_cb(scene_idx, f"Đang kết nối lại Muse (lần {consecutive_net_errors}), giữ nguyên tác vụ")
+            if not browser_task and consecutive_net_errors >= 15:
                 raise RuntimeError(f"[Cảnh {scene_idx}] Mất kết nối liên tục với máy chủ Muse2API ({net_err})")
             await asyncio.sleep(4)
 
@@ -1139,6 +1160,14 @@ def apply_film_characters(prompt: str, scene: Dict[str, Any],
     return out
 
 
+class BrowserImageFailure(RuntimeError):
+    """Technical failure. Changing the prompt is not a valid recovery."""
+
+
+class BrowserImagePending(TimeoutError):
+    """The gateway accepted this task. Never translate this into a second render."""
+
+
 async def generate_keyframe_image(
     prompt: str,
     base_url: str,
@@ -1146,7 +1175,28 @@ async def generate_keyframe_image(
     output_path: str,
     aspect_ratio: str = "9:16",
     reference_image: Optional[str] = None,
+    *, resume_browser_task=None, on_browser_submit=None,
 ) -> Dict[str, Any]:
+    try:
+        return await _generate_keyframe_image(
+            prompt, base_url, api_key, output_path, aspect_ratio, reference_image,
+            resume_browser_task, on_browser_submit,
+        )
+    except (BrowserImagePending, BrowserImageFailure):
+        raise
+    except (httpx.HTTPError, RuntimeError, OSError, ValueError) as error:
+        if base_url.rstrip("/") != muse_connection("browser")[1].rstrip("/") or re.search(
+            r"policy|content refusal|từ chối nội dung|vi phạm nội dung|抱歉|无法直接生成|couldn.t generate",
+            str(error), re.I,
+        ):
+            raise
+        raise BrowserImageFailure(str(error)) from error
+
+
+async def _generate_keyframe_image(
+    prompt, base_url, api_key, output_path, aspect_ratio, reference_image,
+    resume_browser_task, on_browser_submit,
+):
     """Tạo ảnh tĩnh Keyframe trước khi render video qua muse2api với polling an toàn."""
     payload: Dict[str, Any] = {
         "prompt": prompt,
@@ -1163,62 +1213,95 @@ async def generate_keyframe_image(
         payload["affinity"] = affinity
 
     headers = {"Authorization": f"Bearer {api_key}"}
+    browser = base_url.rstrip("/") == muse_connection("browser")[1].rstrip("/")
+    if browser:
+        headers["Idempotency-Key"] = uuid.uuid4().hex
     async with httpx.AsyncClient(timeout=30.0) as client:
-        # Gửi request tạo task async
-        try:
-            r = await client.post(f"{base_url}/v1/images/tasks", json=payload, headers=headers)
-        except Exception:
-            r = await client.post(f"{base_url}/v1/images/generations", json=payload, headers=headers)
+        endpoint = f"{base_url}/v1/images/tasks"
+        if resume_browser_task:
+            if not browser or not re.fullmatch(r"[a-f0-9-]{36}", resume_browser_task):
+                raise BrowserImagePending("Không thể nối lại mã tác vụ ảnh Muse.")
+            data = {"id": resume_browser_task}
+        else:
+            try:
+                r = await client.post(endpoint, json=payload, headers=headers)
+            except httpx.TransportError:
+                if not browser:
+                    raise
+                await asyncio.sleep(1)
+                r = await client.post(endpoint, json=payload, headers=headers)
+            if r.status_code in (404, 405, 501):
+                r = await client.post(f"{base_url}/v1/images/generations", json=payload, headers=headers)
 
-        if r.status_code in (200, 202):
+            if r.status_code not in (200, 202):
+                raise RuntimeError(f"Muse2API trả về HTTP {r.status_code}: {r.text[:300]}")
             try:
                 data = r.json()
             except ValueError as json_err:
                 raise RuntimeError(f"Muse2API trả về nội dung không phải JSON: {json_err}") from json_err
-            task_id = data.get("id") or data.get("task_id")
-            if task_id:
-                # Poll cho tới khi hoàn tất (tối đa 115s, khớp gateway 105s)
-                start_t = time.time()
-                while time.time() - start_t < 115:
-                    await asyncio.sleep(1.5)
+        if task_id := data.get("id") or data.get("task_id"):
+            if browser and on_browser_submit and not resume_browser_task:
+                on_browser_submit(task_id)
+            # Browser jobs can wait behind a leased profile. Start the
+            # render clock only once the gateway dispatches this task.
+            start_t = time.monotonic()
+            processing_at = None
+            poll_until = start_t + (1800 if browser else 115)
+            while time.monotonic() < poll_until:
+                await asyncio.sleep(5 if browser and processing_at is None and time.monotonic() - start_t > 15 else 1.5)
+                try:
                     poll_res = await client.get(f"{base_url}/v1/images/tasks/{task_id}", headers=headers)
-                    # Audit §1.11: không poll lặng lẽ khi server trả lỗi.
-                    if poll_res.status_code in TRANSIENT_HTTP_STATUSES:
-                        continue
-                    poll_res.raise_for_status()
-                    try:
-                        pdata = poll_res.json()
-                    except ValueError as json_err:
-                        raise RuntimeError(f"Muse2API poll ảnh trả về nội dung không phải JSON: {json_err}") from json_err
-                    st = pdata.get("status")
-                    if st == "completed":
-                        img_url = pdata.get("url") or (pdata.get("data", [{}])[0].get("url") if pdata.get("data") else None)
-                        if img_url:
-                            download_url = f"{base_url}{img_url}" if img_url.startswith("/") else img_url
-                            media_headers = browser_media_headers(download_url, base_url, api_key)
-                            await _download_validated(
-                                client, download_url, output_path,
-                                expected="image", max_bytes=MAX_KEYFRAME_BYTES, timeout=60.0,
-                                **({"headers": media_headers} if media_headers else {}),
-                            )
-                            return {"url": download_url, "local_path": output_path}
-                    elif st == "failed":
-                        err_msg = pdata.get("error", "Muse AI báo lỗi khi tạo ảnh")
-                        raise RuntimeError(f"Lỗi sinh ảnh keyframe: {err_msg}")
-                raise TimeoutError("Quá thời gian chờ tạo ảnh keyframe (180s)")
-            elif "data" in data and data["data"]:
-                img_url = data["data"][0].get("url")
-                if img_url:
-                    download_url = f"{base_url}{img_url}" if img_url.startswith("/") else img_url
-                    media_headers = browser_media_headers(download_url, base_url, api_key)
-                    await _download_validated(
-                        client, download_url, output_path,
-                        expected="image", max_bytes=MAX_KEYFRAME_BYTES, timeout=60.0,
-                        **({"headers": media_headers} if media_headers else {}),
-                    )
-                    return {"url": download_url, "local_path": output_path}
+                except httpx.TransportError:
+                    if not browser:
+                        raise
+                    continue
+                # Audit §1.11: không poll lặng lẽ khi server trả lỗi.
+                if poll_res.status_code in TRANSIENT_HTTP_STATUSES:
+                    continue
+                poll_res.raise_for_status()
+                try:
+                    pdata = poll_res.json()
+                except ValueError as json_err:
+                    raise RuntimeError(f"Muse2API poll ảnh trả về nội dung không phải JSON: {json_err}") from json_err
+                st = pdata.get("status")
+                if browser and st == "in_progress":
+                    if processing_at is None:
+                        processing_at = time.monotonic()
+                        poll_until = processing_at + 115
+                    deadline = pdata.get("observation_deadline")
+                    if isinstance(deadline, (int, float)):
+                        until = time.monotonic() + deadline - time.time() + 30
+                        poll_until = max(poll_until, min(processing_at + 1800, until))
+                if st == "completed":
+                    img_url = pdata.get("url") or (pdata.get("data", [{}])[0].get("url") if pdata.get("data") else None)
+                    if img_url:
+                        download_url = f"{base_url}{img_url}" if img_url.startswith("/") else img_url
+                        media_headers = browser_media_headers(download_url, base_url, api_key)
+                        await _download_validated(
+                            client, download_url, output_path,
+                            expected="image", max_bytes=MAX_KEYFRAME_BYTES, timeout=60.0,
+                            **({"headers": media_headers} if media_headers else {}),
+                        )
+                        return {"url": download_url, "local_path": output_path}
+                elif st == "failed":
+                    err_msg = pdata.get("error", "Muse AI báo lỗi khi tạo ảnh")
+                    raise RuntimeError(f"Lỗi sinh ảnh keyframe: {err_msg}")
+            if browser:
+                raise BrowserImagePending(f"Muse đã nhận tác vụ ảnh {task_id}, chưa trả kết quả. Không gửi lại tự động.")
+            raise TimeoutError(f"Quá thời gian chờ tạo ảnh keyframe ({int(poll_until - start_t)}s)")
+        elif "data" in data and data["data"]:
+            img_url = data["data"][0].get("url")
+            if img_url:
+                download_url = f"{base_url}{img_url}" if img_url.startswith("/") else img_url
+                media_headers = browser_media_headers(download_url, base_url, api_key)
+                await _download_validated(
+                    client, download_url, output_path,
+                    expected="image", max_bytes=MAX_KEYFRAME_BYTES, timeout=60.0,
+                    **({"headers": media_headers} if media_headers else {}),
+                )
+                return {"url": download_url, "local_path": output_path}
 
-        raise RuntimeError(f"Muse2API trả về HTTP {r.status_code}: {r.text[:300]}")
+        raise RuntimeError("Muse chưa trả mã tác vụ hoặc URL ảnh.")
 
 
 _OFFSCREEN_SPEECH_VERB_REWRITES = (
@@ -1548,6 +1631,8 @@ async def process_scene(
     characters: Optional[List[Dict[str, Any]]] = None,
     muse_provider: str = "muse2api",
     raw_only: bool = False,
+    resume_browser_task: Optional[str] = None,
+    on_browser_submit: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
     """
     Pipeline xử lý 1 cảnh độc lập với cơ chế kiểm soát retry thông minh (Non-Spamming):
@@ -1674,6 +1759,8 @@ async def process_scene(
 
         max_attempts = 2
         tts_task = None  # khởi tạo trước vòng retry để except handler luôn cancel được (§1.10)
+        browser_submission = uuid.uuid4().hex if muse_provider == "browser" else None
+        browser_task_id = resume_browser_task if browser_submission else None
         for attempt in range(1, max_attempts + 1):
             try:
                 # Audit #8: kiểm tra cờ hủy trước mỗi attempt — không bắt đầu
@@ -1761,21 +1848,26 @@ async def process_scene(
 
                 if scene.get("keep_reference") and not payload.get("reference_image"):
                     raise RuntimeError("Không đọc được ảnh tham chiếu đã chọn.")
-                res = await client.post(
-                    f"{base_url}/v1/videos",
-                    json=payload,
-                    headers=headers,
-                    timeout=60.0,
-                )
-                res.raise_for_status()
-                try:
-                    task_id = res.json().get("id", "")
-                except ValueError as json_err:
-                    raise RuntimeError(
-                        f"Muse2API trả về nội dung không phải JSON (HTTP {res.status_code}): {json_err}"
-                    ) from json_err
+                task_id = browser_task_id
                 if not task_id:
-                    raise ValueError("Muse2API không trả về task_id hợp lệ")
+                    submit_headers = ({**headers, "Idempotency-Key": browser_submission}
+                                      if browser_submission else headers)
+                    res = await client.post(
+                        f"{base_url}/v1/videos", json=payload, headers=submit_headers, timeout=60.0,
+                    )
+                    res.raise_for_status()
+                    try:
+                        task_id = res.json().get("id", "")
+                    except ValueError as json_err:
+                        raise RuntimeError(
+                            f"Muse2API trả về nội dung không phải JSON (HTTP {res.status_code}): {json_err}"
+                        ) from json_err
+                    if not task_id:
+                        raise ValueError("Muse2API không trả về task_id hợp lệ")
+                    if browser_submission:
+                        browser_task_id = task_id
+                        if on_browser_submit:
+                            on_browser_submit(task_id)
 
                 if progress_cb:
                     progress_cb(idx, f"⏳ Task ID: {task_id[:12]}... đang render")
@@ -1785,6 +1877,7 @@ async def process_scene(
                 video_url = await poll_video_task(
                     client, task_id, base_url, headers, idx, progress_cb,
                     cancel_event=cancel_event,
+                    **({"browser_task": True} if browser_submission else {}),
                 )
                 poll_s += time.monotonic() - _poll_t0
 
@@ -2101,7 +2194,7 @@ async def process_scene(
                 ])
 
                 # Nhận diện lỗi tải trang hoặc mạng bận tạm thời của muse.ai
-                is_transient_error = any(k in clean_err for k in [
+                is_transient_error = (bool(browser_submission) and isinstance(e, httpx.TransportError)) or any(k in clean_err for k in [
                     "页面加载超时", "timeout", "timed out", "502", "503", "504", 
                     "Mất kết nối", "Connection reset", "aborted", "10053"
                 ])
@@ -2118,6 +2211,8 @@ async def process_scene(
                             prompt = compliance_prompt
                             scene["prompt"] = compliance_prompt
                             result["compliance_prompt_used"] = compliance_prompt
+                            if browser_submission:
+                                browser_submission, browser_task_id = uuid.uuid4().hex, None
                             msg_retry = (f"🛡️ Cảnh {idx}: prompt gốc bị từ chối — "
                                          f"thử lại ĐÚNG 1 lần bằng compliance_prompt (lần 2/2)...")
                             print(f"[batch_engine] {msg_retry}")
@@ -2129,6 +2224,8 @@ async def process_scene(
                             prompt = healed_prompt
                             scene["prompt"] = healed_prompt
                             result["revised_prompt"] = healed_prompt
+                            if browser_submission:
+                                browser_submission, browser_task_id = uuid.uuid4().hex, None
                             if progress_cb:
                                 progress_cb(idx, "✨ Thử lại lần 2 với prompt an toàn...")
                             continue

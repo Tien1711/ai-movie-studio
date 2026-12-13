@@ -119,7 +119,7 @@ def test_c3_c4_m4_h8_frontend_contracts_and_xss_guards():
 
     # C4: executeBeatBreakdown truyền đủ 11 tham số cho addScene
     idx_fn = app_js.index("async function executeBeatBreakdown")
-    block = app_js[idx_fn: idx_fn + 1500]
+    block = app_js[idx_fn:app_js.index("\n}", idx_fn)]
     assert "b.camera_angle || 'front'" in block
     # Giữa [] và chain_from_previous phải có 2 chuỗi rỗng '', '' cho reference_image & reference_image_name
     assert "[],\n          '',\n          ''," in block or "[],\r\n          '',\r\n          ''," in block

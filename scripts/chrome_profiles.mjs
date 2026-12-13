@@ -7,7 +7,20 @@ const PAIR_TTL_MS = 10 * 60 * 1000;
 const ONLINE_TTL_MS = 120 * 1000;
 const MAX_PROFILES = 32;
 const PROFILE_PROTOCOL = 2;
+const AVAILABILITY = new Set(['login_required', 'approval_required', 'busy_page', 'booting', 'composer_missing', 'draft']);
 const digest = token => createHash('sha256').update(token).digest('hex');
+const THREAD_ORIGIN = 'https://muse.ai';
+
+function museThread(value) {
+  if (typeof value !== 'string' || value.length > 2000) return null;
+  try {
+    const url = new URL(value);
+    if (url.origin === THREAD_ORIGIN && !url.username && !url.password) {
+      return url.origin + url.pathname + url.search;
+    }
+  } catch {}
+  return null;
+}
 
 export class RequestError extends Error {
   constructor(status, message) {
@@ -25,7 +38,8 @@ export class ChromeProfiles {
       notReadyRecoverMs = 20_000,
       recoverCooldownMs = 25_000,
       wakeWindowMs = 45_000,
-      staleLeaseMs = 95_000,
+      staleLeaseMs = 45_000,
+      observeMs = 20 * 60_000,
     } = {},
   ) {
     this.file = file;
@@ -35,6 +49,7 @@ export class ChromeProfiles {
     this.recoverCooldownMs = recoverCooldownMs;
     this.wakeWindowMs = wakeWindowMs;
     this.staleLeaseMs = staleLeaseMs;
+    this.observeMs = observeMs;
     this.saved = { selected: null, profiles: [] };
     if (file) {
       try {
@@ -45,11 +60,14 @@ export class ChromeProfiles {
     }
     this.online = new Map();
     this.pending = new Map();
+    this.receipts = new Map();
     this.pairing = null;
     this.affinity = new Map();
     this.lastUsed = new Map();
     this.notReadySince = new Map();
     this.lastRecoverSent = new Map();
+    this.recovering = new Map();
+    this.busyRecovery = new Map();
     this.wakeRequestedUntil = 0;
     this.readyWaiters = new Set();
   }
@@ -86,9 +104,10 @@ export class ChromeProfiles {
     }
   }
 
-  waitForReady(timeoutMs = 20_000) {
-    if (this.readyProfiles().length > 0) return Promise.resolve(true);
-    if (this.onlineProfiles().length === 0) return Promise.resolve(false);
+  waitForReady(timeoutMs = 20_000, id, waitOffline = false) {
+    const ready = () => id ? this.readiness(id).ready : this.readyProfiles().length > 0;
+    if (ready()) return Promise.resolve(true);
+    if (!waitOffline && (id ? !this.readiness(id).online : this.onlineProfiles().length === 0)) return Promise.resolve(false);
     this.requestWake();
     return new Promise(resolve => {
       let settled = false;
@@ -101,11 +120,11 @@ export class ChromeProfiles {
       };
       const waiter = {
         check: () => {
-          if (this.readyProfiles().length > 0) done(true);
+          if (ready()) done(true);
         },
         abort: () => done(false),
       };
-      const timer = setTimeout(() => done(this.readyProfiles().length > 0), timeoutMs);
+      const timer = setTimeout(() => done(ready()), timeoutMs);
       this.readyWaiters.add(waiter);
     });
   }
@@ -114,7 +133,14 @@ export class ChromeProfiles {
   // film keeps its browser while that browser is idle, otherwise the least recently used
   // idle profile takes the work so a single film can still fan out across browsers.
   acquire(affinity, taken) {
-    const free = this.readyProfiles().filter(({ id }) => !taken.has(id) && !this.pending.has(id));
+    const available = this.readyProfiles().filter(({ id }) => !taken.has(id) && !this.pending.has(id));
+    // Prefer builds that can collect detached players. Older workers can
+    // still take additional jobs when all updated profiles are occupied.
+    const current = available.filter(({ id }) => {
+      const version = this.online.get(id)?.extensionVersion;
+      return version && version.localeCompare('1.5.31', 'en', { numeric: true }) >= 0;
+    });
+    const free = current.length ? current : available;
     if (!free.length) return null;
     const preferred = affinity ? this.affinity.get(affinity) : undefined;
     const chosen = free.find(({ id }) => id === preferred)
@@ -156,7 +182,9 @@ export class ChromeProfiles {
     const status = this.online.get(id);
     const online = !!status && Date.now() - status.seen < this.onlineTtlMs;
     const reload = online && (status.protocol !== PROFILE_PROTOCOL || (this.chatMode === 'main' && !status.mainChat));
-    return { online, ready: online && !reload && status.ready, ...(reload ? { reload: true } : {}) };
+    const recovering = this.recovering.has(id) || this.pending.get(id)?.reconnecting === true;
+    return { online, ready: online && !reload && !recovering && status.ready,
+      ...(reload ? { reload: true } : {}), ...(recovering ? { recovering: true } : {}) };
   }
 
   list() {
@@ -166,10 +194,15 @@ export class ChromeProfiles {
       pool: this.pool,
       profiles: this.saved.profiles.map(({ id, name }) => {
         const job = this.pending.get(id);
+        const status = this.readiness(id);
+        const availability = this.online.get(id)?.availability;
         return {
           id,
           name,
-          ...this.readiness(id),
+          ...status,
+          ...(this.online.get(id)?.extensionVersion ? { extension_version: this.online.get(id).extensionVersion } : {}),
+          ...(this.online.get(id)?.recoveryAware ? { recovery_aware: true } : {}),
+          ...(status.online && !status.ready && availability ? { availability } : {}),
           ...(job ? { busy: true, ...(job.stage ? { stage: job.stage } : {}) } : {}),
         };
       }),
@@ -225,6 +258,9 @@ export class ChromeProfiles {
     this.online.delete(id);
     this.notReadySince.delete(id);
     this.lastRecoverSent.delete(id);
+    this.recovering.delete(id);
+    this.busyRecovery.delete(id);
+    this.receipts.delete(id);
     const pending = this.pending.get(id);
     if (pending) {
       clearTimeout(pending.timer);
@@ -243,39 +279,197 @@ export class ChromeProfiles {
     return profile.id;
   }
 
-  poll(id, { tab, ready, protocol, needsApproval, mainChat, stage }) {
+  recoverySignal(id, now) {
+    if (now - (this.lastRecoverSent.get(id) ?? -Infinity) < this.recoverCooldownMs) return {};
+    this.lastRecoverSent.set(id, now);
+    return { recover: 'wake_reload' };
+  }
+
+  requireRecovery(id, tab) {
+    this.recovering.set(id, tab);
+    this.busyRecovery.set(id, { tab, after: Date.now() + this.notReadyRecoverMs });
+    this.lastRecoverSent.delete(id);
+    this.requestWake();
+  }
+
+  recoverIdleWorker(id) {
+    const state = this.online.get(id);
+    if (!this.readiness(id).online || this.pending.has(id) || !state?.tab
+        || state.availability !== 'busy_page' || !state.blocked) {
+      throw new RequestError(409, 'Chỉ khôi phục tab Muse báo bận khi không còn tác vụ Studio.');
+    }
+    if (!this.recovering.has(id)) this.requireRecovery(id, state.tab);
+  }
+
+  poll(id, { tab, ready, protocol, needsApproval, mainChat, stage, watchdog, blocked, availability,
+    resumeCapable, activeId, activeThread, turnEvidence, extensionVersion, refreshBeforeSend }) {
+    const now = Date.now();
+    const existing = this.pending.get(id);
+    // The background worker reports liveness independently. It never renews or
+    // takes over a lease for the document executing the command.
+    if (watchdog === true) {
+      if (existing?.updateUntil > now && !existing.leasedTo && !this.online.get(id)?.blocked) {
+        return { command: null };
+      }
+      if (existing?.resumable && existing.reconnecting && !existing.needsApproval
+          && !existing.waitingForLogin && !existing.writing) {
+        return { command: null, hold: true, ...this.recoverySignal(id, now) };
+      }
+      if (existing?.leasedTo || this.online.get(id)?.blocked) return { command: null, hold: true };
+      return { command: null, ...(this.recovering.has(id) || this.wakeRequestedUntil > now
+        ? this.recoverySignal(id, now) : {}) };
+    }
     if (typeof tab !== 'string' || !/^[a-f0-9-]{36}$/.test(tab)) {
       throw new RequestError(422, 'Tab Muse không hợp lệ.');
     }
-    const now = Date.now();
-    const existing = this.pending.get(id);
-    if (existing?.leasedTo && existing.leasedTo !== tab) {
+    const compatible = protocol === PROFILE_PROTOCOL && (this.chatMode !== 'main' || mainChat === true);
+    const canResume = existing?.resumable && resumeCapable === true && compatible && !existing.writing
+      && (ready === true || (existing.thread && ['busy_page', 'approval_required'].includes(availability)));
+    // A restored command has no valid upload lease. Let an old document restart
+    // observation from byte zero before it can send another chunk.
+    if (existing?.thread && !existing.leasedTo && activeId) {
+      return { command: null, ...(needsApproval ? {} : this.recoverySignal(id, now)) };
+    }
+    if (existing?.leasedTo && existing.leasedTo !== tab && !(canResume && existing.reconnecting)) {
+      if (existing.resumable && existing.reconnecting && compatible && resumeCapable === true
+          && availability === 'login_required') {
+        existing.waitingForLogin = true;
+        const status = this.online.get(id);
+        if (status) Object.assign(status, { ready: false, blocked: true, availability, seen: now });
+      }
       return { command: null };
     }
-    this.online.set(id, { tab, ready: ready === true || !!existing?.leasedTo, protocol, mainChat: mainChat === true, seen: now });
+    const isBlocked = blocked === true || (!existing && needsApproval === true);
+    const recovery = this.busyRecovery.get(id);
+    // A timed-out chat can leave the Stop control visible indefinitely.
+    // Allow one refresh of that same document, never a new or leased tab.
+    if (recovery && (tab !== recovery.tab || existing || needsApproval || activeId
+        || availability !== 'busy_page' || !isBlocked)) this.busyRecovery.delete(id);
+    this.online.set(id, { tab, ready: !isBlocked && (ready === true || !!existing?.leasedTo),
+      blocked: isBlocked, recoveryAware: typeof blocked === 'boolean',
+      availability: AVAILABILITY.has(availability) ? availability : undefined,
+      extensionVersion: typeof extensionVersion === 'string' && /^\d+(\.\d+){1,3}$/.test(extensionVersion) ? extensionVersion : undefined,
+      protocol, mainChat: mainChat === true, seen: now });
+    if (this.busyRecovery.has(id) && now >= recovery.after) {
+      const signal = this.recoverySignal(id, now);
+      if (signal.recover) this.busyRecovery.delete(id);
+      return { command: null, ...signal };
+    }
     if (existing?.leasedTo === tab) {
       existing.needsApproval = needsApproval === true;
       if (typeof stage === 'string' && stage.trim()) existing.stage = stage.trim().slice(0, 140);
+      if (existing.resumable && activeId === existing.command.id) {
+        const thread = museThread(activeThread);
+        if (existing.thread && activeThread) existing.missingScans = 0;
+        if (existing.thread && turnEvidence === 'reply' && !existing.replySeen) {
+          existing.note?.('replyAt');
+          existing.replySeen = true;
+        }
+        if (existing.thread && thread && thread !== existing.thread) {
+          existing.checkpoint?.(thread, existing.deadlineAt);
+          existing.thread = thread;
+        }
+        existing.reconnecting = false;
+        existing.waitingForLogin = false;
+        this.lastRecoverSent.delete(id);
+        return { command: null };
+      }
+    }
+    // Older extensions cannot act on a reload signal when reporting ready.
+    // An empty stage from their idle loop also confirms the old command has exited.
+    const idleLegacy = typeof blocked !== 'boolean' && typeof stage === 'string' && !stage.trim();
+    if (this.recovering.has(id) && (this.recovering.get(id) !== tab || idleLegacy) && ready === true && !isBlocked
+        && protocol === PROFILE_PROTOCOL && (this.chatMode !== 'main' || mainChat === true)) {
+      this.recovering.delete(id);
     }
     const isReady = this.readiness(id).ready;
+    if (existing?.thread && !existing.leasedTo && canResume && !activeId) {
+      // Give old builds an idle poll between observation attempts, so their
+      // built-in local update check can run even with a long batch waiting.
+      const legacyVideo = existing.command.kind === 'video' && /^1\.5\.2[0-9]$/.test(extensionVersion);
+      if (legacyVideo && existing.yieldForUpdate && ready && !isBlocked) {
+        existing.updateUntil ??= now + 6000;
+        if (now < existing.updateUntil) return { command: null };
+      }
+      existing.leasedTo = tab;
+      existing.resumable = true;
+      existing.reconnecting = false;
+      const command = this.resumableCommand(existing, now);
+      if (legacyVideo && !existing.yieldForUpdate && command.timeoutMs > 90000) {
+        existing.yieldForUpdate = true;
+        command.timeoutMs = 45000;
+      }
+      return { command };
+    }
+    if (existing?.thread && !existing.leasedTo) {
+      existing.waitingForLogin = availability === 'login_required';
+      return { command: null };
+    }
     if (ready === true && isReady) {
       this.notReadySince.delete(id);
       this._notifyReady();
     }
-    if (!existing && !isReady) {
+    if (!existing?.leasedTo && !isReady && !isBlocked) {
       if (!this.notReadySince.has(id)) this.notReadySince.set(id, now);
       const staleDuration = now - this.notReadySince.get(id);
-      const lastSent = this.lastRecoverSent.get(id) || 0;
-      if ((this.wakeRequestedUntil > now || staleDuration >= this.notReadyRecoverMs)
-          && now - lastSent >= this.recoverCooldownMs) {
-        this.lastRecoverSent.set(id, now);
-        return { command: null, recover: 'wake_reload' };
+      if (this.recovering.has(id) || this.wakeRequestedUntil > now || staleDuration >= this.notReadyRecoverMs) {
+        return { command: null, ...this.recoverySignal(id, now) };
       }
       return { command: null };
     }
-    if (!existing || existing.leasedTo || !isReady) return { command: null };
+    if (!existing) return { command: null };
+    if (existing.leasedTo) {
+      if (!canResume || activeId) return { command: null };
+      if (existing.mediaSize) {
+        this.mediaFiles.discard(existing.command.id);
+        existing.mediaSize = 0;
+        existing.lastChunk = null;
+      }
+      existing.leasedTo = tab;
+      existing.waitingForLogin = false;
+      return { command: this.resumableCommand(existing, now) };
+    }
+    if (!isReady) return { command: null };
+    // A live extension heartbeat is not a receipt from Muse. Before leasing a
+    // new command, let an idle, unfocused and empty tab renew its session.
+    // Keep the original queue entry and deadline. Never reload a running turn.
+    if (!existing.thread && refreshBeforeSend === true && availability === 'ready'
+        && !activeId && !needsApproval && !isBlocked && resumeCapable === true
+        && (!existing.refreshTab || existing.refreshTab === tab)) {
+      existing.refreshTab = tab;
+      existing.stage = 'Đang kết nối lại tab Muse trước khi gửi';
+      return { command: null, hold: true, ...this.recoverySignal(id, now) };
+    }
+    if (existing.refreshTab === tab) return { command: null, hold: true };
     existing.leasedTo = tab;
-    return { command: existing.command };
+    existing.resumable = resumeCapable === true;
+    return { command: existing.resumable ? this.resumableCommand(existing, now) : existing.command };
+  }
+
+  resumableCommand(job, now) {
+    const { command, thread, deadlineAt } = job;
+    const { files, ...details } = command;
+    return { ...details, resumeSupported: true, resumeChat: !command.kind, timeoutMs: Math.max(0, Math.min(command.timeoutMs, deadlineAt - now)),
+      ...(thread ? { resumeThread: thread } : { files }) };
+  }
+
+  begin(id, data) {
+    const job = this.leasedJob(id, data);
+    const thread = museThread(data.thread);
+    if (!job.resumable || !thread) {
+      throw new RequestError(422, 'Cuộc trò chuyện Muse không hợp lệ.');
+    }
+    if (job.thread && (job.thread !== thread || job.begunBy !== data.tab)) {
+      throw new RequestError(409, 'Yêu cầu đã được đánh dấu gửi. Hãy tiếp tục theo dõi lượt chat.');
+    }
+    if (!job.thread) {
+      const deadline = job.command.kind ? Math.max(job.deadlineAt, Date.now() + this.observeMs) : job.deadlineAt;
+      job.checkpoint?.(thread, deadline);
+      job.deadlineAt = deadline;
+    }
+    job.thread = thread;
+    job.begunBy = data.tab;
+    return { accepted: true };
   }
 
   leasedJob(id, data) {
@@ -288,12 +482,16 @@ export class ChromeProfiles {
 
   async appendMedia(id, data) {
     const job = this.leasedJob(id, data);
+    const previous = job.lastChunk;
+    if (previous?.offset === data.offset && previous.data === data.data) return { size: job.mediaSize };
     if (!job.command.kind || data.offset !== job.mediaSize || job.writing) {
       throw new RequestError(409, 'Dữ liệu media gửi sai thứ tự.');
     }
     job.writing = true;
     try {
       job.mediaSize = await this.mediaFiles.append(job.command.id, job.mediaSize, data.data, job.command.kind);
+      job.lastChunk = { offset: data.offset, data: data.data };
+      if (!data.offset) job.note?.('mediaAt');
     } catch (error) {
       throw new RequestError(422, error.message);
     } finally {
@@ -302,11 +500,59 @@ export class ChromeProfiles {
     return { size: job.mediaSize };
   }
 
-  async finish(id, data) {
+  finish(id, data) {
+    const receipt = this.receipts.get(id);
+    if (receipt?.command === data.id && receipt.tab === data.tab) return receipt.response;
     const pending = this.leasedJob(id, data);
+    if (pending.writing) throw new RequestError(409, 'Đang ghi gói media cuối.');
+    // Older extensions end a text-only turn after 5s. Resume observation of
+    // the original marker, never resubmit its prompt or restart its deadline.
+    const awaitingVideo = pending.command.kind === 'video' && !data.error
+      && !data.videoUploaded && !data.mediaUploaded && !data.media?.length
+      && typeof data.reply === 'string' && !/https:\/\/muse\.ai\/files\//i.test(data.reply)
+      && /^(?:đã nhận lệnh|đang (?:dựng|tạo|render|xử lý)|(?:tôi|mình) đang (?:dựng|tạo|render|xử lý)|I['’]m (?:generating|rendering|creating) (?:the|your) video)/iu.test(data.reply.trim());
+    const legacyUnconfirmed = data.recoverTab === true && !pending.checkedSend
+      && data.error === 'Tab Muse bị mất kết nối ("Không xác nhận là đã gửi").';
+    // The marker has disappeared from a loaded history. Re-observe twice,
+    // but never click Send again or tie up an idle account for twenty minutes.
+    const oldLookupMiss = data.recoverTab === true && data.error?.startsWith?.('Muse chưa xác nhận đã gửi yêu cầu.')
+      && /^Tìm mã lượt Muse \([1-9]\d* lượt hiển thị,/.test(pending.stage || '');
+    if (pending.resumable && pending.thread && (data.markerMissing || oldLookupMiss) && !pending.replySeen
+        && !pending.mediaSize && data.observeAgain && !data.needsApproval) {
+      pending.missingScans = (pending.missingScans || 0) + 1;
+      if (pending.missingScans >= 2) {
+        data = { ...data, observeAgain: false, recoverTab: false,
+          error: 'Không tìm thấy mã lượt gửi sau hai lần đọc lại lịch sử. Kiểm tra Muse trước khi tạo lại.' };
+      }
+    }
+    if (pending.resumable && pending.thread && (pending.command.kind || data.observeAgain) && !data.needsApproval
+        && (data.timedOut || data.observeAgain || awaitingVideo || legacyUnconfirmed) && Date.now() + 5000 < pending.deadlineAt) {
+      if (legacyUnconfirmed) pending.checkedSend = true;
+      this.mediaFiles.discard(pending.command.id);
+      pending.mediaSize = 0;
+      pending.lastChunk = null;
+      pending.leasedTo = null;
+      pending.reconnecting = true;
+      pending.stage = 'Đang tìm lại kết quả trong lượt Muse đã gửi';
+      return { accepted: true };
+    }
     clearTimeout(pending.timer);
     clearInterval(pending.watchdog);
     this.pending.delete(id);
+    const response = this.finishResult(id, data, pending);
+    this.receipts.set(id, { command: data.id, tab: data.tab, response });
+    return response;
+  }
+
+  async finishResult(id, data, pending) {
+    const recoveryScheduled = data.needsApproval !== true && data.recoverTab === true
+      && !!(data.error || data.timedOut === true);
+    if (data.needsApproval === true) {
+      const status = this.online.get(id);
+      if (status?.tab === data.tab) Object.assign(status, { ready: false, blocked: true });
+    } else if (recoveryScheduled) {
+      this.requireRecovery(id, data.tab);
+    }
     let mediaUrl;
     let mediaError;
     try {
@@ -316,7 +562,7 @@ export class ChromeProfiles {
     } catch (error) {
       mediaError = error.message;
     } finally {
-      await this.mediaFiles.discardAsync(pending.command.id);
+      await this.mediaFiles.discardAsync(pending.command.id).catch(() => {});
     }
     const reply = typeof data.reply === 'string' ? data.reply.slice(0, 512000) : '';
     const media = Array.isArray(data.media)
@@ -326,8 +572,9 @@ export class ChromeProfiles {
       error: mediaError || (typeof data.error === 'string' ? data.error.slice(0, 160) : undefined),
       timedOut: data.timedOut === true,
       needsApproval: data.needsApproval === true,
+      retryable: recoveryScheduled && pending.resumable && !pending.thread,
     });
-    return { accepted: true };
+    return { accepted: true, ...(recoveryScheduled ? { recoveryScheduled: true } : {}) };
   }
 
   close() {
@@ -342,6 +589,7 @@ export class ChromeProfiles {
       job.complete({ error: 'Gateway Muse Browser đã dừng.' });
     }
     this.pending.clear();
+    this.receipts.clear();
   }
 
   activeDriver(fallback) {
@@ -353,6 +601,7 @@ export class ChromeProfiles {
   profileDriver(id) {
     const chatMode = this.chatMode;
     return {
+      profileId: id,
       status: async () => {
         const { online, ready, reload } = this.readiness(id);
         return { loggedIn: ready, composerReady: ready, browserRunning: online, reload };
@@ -361,16 +610,18 @@ export class ChromeProfiles {
         const job = this.pending.get(id);
         if (!job) return null;
         if (job.needsApproval) return 'Muse đang chờ bạn xác nhận trong tab Chrome.';
+        if (job.waitingForLogin) return 'Muse cần đăng nhập lại để tiếp tục tác vụ.';
         return job.stage || null;
       },
-      run: async (prompt, files, timeoutMs, kind) => {
-        if (!this.readiness(id).ready) throw new RequestError(503, 'Mở tab Muse của Studio trong profile Chrome đã chọn.');
+      run: async (prompt, files, timeoutMs, kind, recovery = {}) => {
+        if (!recovery.thread && !this.readiness(id).ready) throw new RequestError(503, 'Mở tab Muse của Studio trong profile Chrome đã chọn.');
         if (this.pending.has(id)) throw new RequestError(409, 'Profile này đang xử lý yêu cầu Muse.');
         const command = {
-          id: randomUUID(), prompt, timeoutMs, kind, chatMode,
+          id: recovery.commandId || randomUUID(), prompt, timeoutMs, kind, chatMode: recovery.chatMode || chatMode,
           files: files.map(({ buffer, name, mimeType }) => ({ data: buffer.toString('base64'), name, mimeType })),
         };
         const createdAt = Date.now();
+        const graceMs = kind ? 65000 : 5000;
         return new Promise(complete => {
           let settled = false;
           const finishOnce = outcome => {
@@ -380,13 +631,35 @@ export class ChromeProfiles {
             clearInterval(watchdog);
             complete(outcome);
           };
-          const timer = setTimeout(() => {
+          const expire = () => {
+            const job = this.pending.get(id);
+            if (job?.command.id !== command.id) return;
+            if (Date.now() < job.deadlineAt) {
+              timer = setTimeout(expire, job.deadlineAt - Date.now());
+              job.timer = timer;
+              return;
+            }
             clearInterval(watchdog);
             this.pending.delete(id);
             this.mediaFiles.discard(command.id);
-            this.requestWake();
-            finishOnce({ timedOut: true });
-          }, timeoutMs + (kind ? 65000 : 5000));
+            if (!this.online.get(id)?.blocked) {
+              this.requireRecovery(id, this.online.get(id)?.tab);
+            }
+            const status = this.online.get(id);
+            if (job?.needsApproval) {
+              if (status) Object.assign(status, { ready: false, blocked: true });
+              finishOnce({ needsApproval: true });
+            } else if (job?.thread) {
+              const reason = job.mediaSize ? 'Đã thấy media nhưng tải chưa xong'
+                : job.replySeen ? 'Muse đã phản hồi nhưng chưa thu được media'
+                  : 'Chưa xác nhận được Muse đã nhận lệnh';
+              finishOnce({ error: 'Đã hết hạn theo dõi. ' + reason + '. Kiểm tra lượt cũ trước khi dựng lại.' });
+            } else {
+              finishOnce({ timedOut: true, retryable: job?.resumable === true });
+            }
+          };
+          const deadlineAt = recovery.deadlineAt || createdAt + timeoutMs + graceMs;
+          let timer = setTimeout(expire, Math.max(1, deadlineAt - createdAt));
           const checkEveryMs = Math.min(10_000, Math.max(25, Math.floor(this.staleLeaseMs / 2)));
           const watchdog = setInterval(() => {
             const job = this.pending.get(id);
@@ -396,10 +669,26 @@ export class ChromeProfiles {
             }
             const lastSeen = job.leasedTo ? (this.online.get(id)?.seen || createdAt) : createdAt;
             if (!job.writing && Date.now() - lastSeen > this.staleLeaseMs) {
+              if (job.resumable) {
+                if (!job.reconnecting) {
+                  job.reconnecting = true;
+                  job.stage = 'Đang kết nối lại để tiếp tục tác vụ Muse';
+                  const status = this.online.get(id);
+                  if (status) status.ready = false;
+                }
+                return;
+              }
               this.pending.delete(id);
               this.mediaFiles.discard(command.id);
-              this.requestWake();
-              finishOnce({ error: 'Tab Muse bị treo hoặc mất kết nối — đang tự khởi động lại.' });
+              const status = this.online.get(id);
+              if (job.needsApproval && status) {
+                Object.assign(status, { ready: false, blocked: true });
+                finishOnce({ needsApproval: true });
+              } else {
+                this.requireRecovery(id, status?.tab);
+                finishOnce({ error: 'Tab Muse bị treo hoặc mất kết nối — đang tự khởi động lại.',
+                  retryable: !job.leasedTo });
+              }
             }
           }, checkEveryMs);
           this.pending.set(id, {
@@ -408,6 +697,11 @@ export class ChromeProfiles {
             timer,
             watchdog,
             leasedTo: null,
+            deadlineAt,
+            checkpoint: recovery.checkpoint, note: recovery.note, replySeen: !!recovery.replySeen,
+            thread: recovery.thread,
+            resumable: !!recovery.thread,
+            reconnecting: !!recovery.thread,
             mediaSize: 0,
           });
         });

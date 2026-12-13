@@ -4901,6 +4901,12 @@ async def _browser_profiles_request(method: str, path: str = "", **kwargs):
     if not response.is_success:
         detail = data.get("error") if isinstance(data, dict) else None
         raise HTTPException(status_code=response.status_code, detail=detail or "Gateway Browser chưa hỗ trợ profile Chrome.")
+    if isinstance(data, dict) and isinstance(data.get("profiles"), list):
+        manifest = Path(__file__).resolve().parent / "chrome-muse-profile" / "manifest.json"
+        try:
+            data["extension_target"] = json.loads(manifest.read_text(encoding="utf-8"))["version"]
+        except (OSError, ValueError, KeyError, TypeError):
+            logger.warning("Không đọc được phiên bản tiện ích Muse trong thư mục Studio.")
     return JSONResponse(data, headers={"Cache-Control": "no-store"})
 
 
@@ -5042,18 +5048,23 @@ async def muse_settings_health(provider: Literal["muse2api", "browser"]):
     return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
 
+from studio_build import SERVER_BUILD
+
+
 @app.get("/api/health")
 async def health_check():
     """Check whether the active Muse provider is ready."""
     result = await _check_muse_gateway(MUSE_PROVIDER, MUSE_API_URL, MUSE_API_KEY)
     return {
         "studio": True,
+        "studio_build": SERVER_BUILD,
         "muse2api": result["ready"],
         "muse_provider": MUSE_PROVIDER,
         "muse_url": MUSE_API_URL,
         "accounts": result["accounts"],
         "muse_pool": result.get("pool", False),
         "muse_busy": result.get("busy", 0),
+        "script_timeout_seconds": studio_routes.wf.BROWSER_CHAT_SECONDS if MUSE_PROVIDER == "browser" else 120,
         "muse_error": result["error"],
     }
 

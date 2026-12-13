@@ -1351,17 +1351,24 @@ def merge_clips_advanced(
             for c in clips:
                 f.write(_concat_list_line(c))
         try:
-            try:
-                _run_compose_ffmpeg([FFMPEG, "-y", "-f", "concat", "-safe", "0", "-i", clist, "-c", "copy", output_path], check=True, capture_output=True, timeout=120)
-                return output_path
-            except Exception:
-                pass
-            # Fallback sang encode 1 lượt nếu stream copy không tương thích
-            _run_compose_ffmpeg([
-                FFMPEG, "-y", "-f", "concat", "-safe", "0", "-i", clist,
-                "-c:v", "libx264", "-preset", "fast", "-crf", "20",
-                "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", output_path
-            ], check=True, capture_output=True, timeout=120)
+            cmd = [FFMPEG, "-y", "-f", "concat", "-safe", "0", "-i", clist]
+            if check_video_has_audio(clips[0]):
+                # AAC packets contain encoder padding at both ends. Joining packets
+                # directly can accumulate a frame of delay at every scene boundary.
+                chains = []
+                for i, path in enumerate(clips, 1):
+                    dur = get_media_duration(path)
+                    if not dur:
+                        raise ValueError(f"Không đo được thời lượng cảnh {i}")
+                    cmd.extend(["-i", path])
+                    chains.append(f"[{i}:a:0]aresample=44100,apad,atrim=duration={dur:.6f},asetpts=N/SR/TB[a{i}]")
+                inputs = "".join(f"[a{i}]" for i in range(1, n + 1))
+                chains.append(f"{inputs}concat=n={n}:v=0:a=1[aout]")
+                cmd += ["-filter_complex", ";".join(chains), "-map", "0:v:0", "-map", "[aout]",
+                        "-c:v", "copy", "-c:a", "aac", "-b:a", "192k"]
+            else:
+                cmd += ["-c:v", "copy"]
+            _run_compose_ffmpeg([*cmd, output_path], check=True, capture_output=True, timeout=300)
             return output_path
         except Exception as _demux_err:
             print(f"[merge_clips_advanced] Concat Demuxer thất bại ({_demux_err}), thử Concat Filter...")

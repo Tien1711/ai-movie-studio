@@ -98,6 +98,14 @@ Mở [Studio trên máy này](http://127.0.0.1:8000). Điền `MUSE2API_KEY` do 
 
 ### 5. Kết nối qua Chrome hoặc Edge
 
+Khi dùng Muse Browser với 5 profile, chạy `python scripts/check_muse_ready.py` sau khi mở Studio. Lệnh chỉ đọc trạng thái, không gửi yêu cầu dựng phim. Dùng `--port` và `--expected` nếu cổng hoặc số profile khác mặc định. Mã thoát 0 cho biết Studio đang dùng thời gian chờ kịch bản 360 giây, Pool đã bật và tất cả profile đều sẵn sàng với đúng phiên bản tiện ích trong dự án.
+
+Kiểm tra bản chạy production bằng `python scripts/check_muse_ready.py --port 8001 --wait 45`. Lệnh so sánh mã bản dựng của Studio và gateway đang chạy với các tệp trên đĩa. Nếu khác, chờ hết tác vụ rồi đóng đúng dịch vụ cũ và mở lại `start_studio_production.bat`. Trạng thái sẵn sàng chỉ xác nhận kết nối và phiên bản. Cần kiểm tra việc trả tệp bằng một tác vụ thực.
+
+Với Muse Browser, gateway ghi tạm nội dung và ảnh tham chiếu của các yêu cầu chưa chuyển cho worker trong `workspace/_settings/*.queued.json`. Tệp được dọn khi giao việc. Hãy giữ thư mục này riêng tư. Sau khi khởi động lại, gateway chỉ chuyển tiếp tác vụ còn chờ, chưa giao và chưa quá 30 phút. Nếu đã có dấu mốc cuộc trò chuyện, gateway chỉ dò kết quả cũ. Nếu dừng giữa lúc giao việc và ghi dấu mốc, kiểm tra lượt đó trong Muse trước khi tạo lại. Khi cả hai tệp hàng đợi đều hỏng, Studio dừng ghi để bảo vệ các dự án.
+
+Nếu Studio báo đang kết nối lại, hãy để cảnh tiếp tục chạy. Khi đã có mã tác vụ trình duyệt, Studio truy vấn lại mã đó trong thời hạn chờ của cảnh. Việc tải lại tiện ích nên thực hiện lúc profile rảnh. Sau khi sửa Python, khởi động lại máy chủ Studio khi hàng đợi trống để nạp mã mới.
+
 Studio mặc định dùng `MUSE_PROVIDER=muse2api`. Chế độ `browser` dùng phiên Muse đã đăng nhập để tạo kịch bản, ảnh và video. Cửa sổ riêng sử dụng driver [Muse-Chat-MCP](https://github.com/duclm1x1/Muse-Chat-MCP). Profile Chrome đã ghép nối sử dụng tiện ích của Studio.
 
 1. Cài Node.js 22 và Chrome hoặc Edge. Clone [Muse-Chat-MCP](https://github.com/duclm1x1/Muse-Chat-MCP) vào thư mục riêng và chạy `npm install` tại đó. Studio đã kiểm tra giao diện driver tại commit `6c00e8c`.
@@ -113,6 +121,10 @@ Studio mặc định dùng `MUSE_PROVIDER=muse2api`. Chế độ `browser` dùng
 Browser xử lý một yêu cầu tại một thời điểm. Khi dùng ảnh tham chiếu, tải ảnh lên Studio. Gateway chờ ảnh hoặc video của lượt hiện tại kể cả khi phần văn bản đã hoàn thành. Gateway hỗ trợ liên kết chia sẻ và media nội tuyến như ảnh WebP, video MP4 hoặc WebM. Cửa sổ riêng dùng `downloadMedia` của Muse-Chat-MCP để lấy tệp nội tuyến. Tiện ích gửi tệp từ profile đã ghép nối sang gateway theo từng gói. Tệp nội tuyến được giữ tối đa một giờ, nên tải clip Quick Video về nếu cần lưu lâu hơn. Các luồng dựng phim tải media vào workspace.
 
 Trong **Cài đặt → Kết nối Muse → Cuộc trò chuyện Muse**, chọn **Chỉ dùng chat chính** để gửi yêu cầu vào cuộc trò chuyện chính của tài khoản Muse. Các yêu cầu chạy sau khi lưu dùng lựa chọn mới. Với profile Chrome đã ghép nối, chế độ này cần tiện ích **AI Movie Studio – Muse Profile** phiên bản 1.2.0 trở lên.
+
+Từ tiện ích **1.5.17**, Studio ghi nhận lượt chat trước khi tab gửi lệnh tạo media. Trong vòng 20 phút, gateway có thể tiếp tục tìm kết quả trên đúng profile sau khi tab tải lại hoặc gateway khởi động lại. Tác vụ clip trong MuseStudio có thể nối lại sau khi Studio khởi động lại nếu các cảnh đang xử lý đã lưu được mã tác vụ. Khi Muse yêu cầu đăng nhập hoặc xác nhận, mở đúng profile để hoàn tất.
+
+Từ **1.5.20**, tiện ích đã nạp từ thư mục `chrome-muse-profile` tự nhận bản mới trong cùng thư mục. Đặt số phiên bản mới trong `manifest.json` sau khi đã lưu các tệp mã của bản phát hành. Tiện ích đợi tab Muse ở nền, ô chat trống và profile rảnh trước khi tự nạp. Với các profile còn chạy bản cũ, nạp **1.5.20** một lần trong Chrome để bật tính năng này.
 
 Tỷ lệ khung hình và thời lượng là yêu cầu trong prompt. Kiểm tra tệp thực tế để xác nhận thông số đầu ra. [Thông số đo bằng ffprobe trong Muse Manual](https://github.com/duclm1x1/Muse-Chat-MCP/blob/6c00e8c/manual/MUSE_MANUAL.md)
 

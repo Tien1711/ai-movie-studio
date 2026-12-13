@@ -1,4 +1,5 @@
 import asyncio
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -7,6 +8,190 @@ import muse_connection as muse_config
 
 import app as studio
 from muse_connection import muse_connection
+
+
+def test_batch_queue_retries_temporary_windows_lock(monkeypatch, tmp_path):
+    import batch_video_engine as batch
+    import json
+
+    path = tmp_path / "batch_queue.json"
+    monkeypatch.setattr(batch, "QUEUE_FILE", path)
+    monkeypatch.setattr(batch, "QUEUE_BAK_FILE", tmp_path / "backup.json")
+    manager = batch.BatchVideoManager(recover_on_init=False)
+    replace = batch.os.replace
+    calls = []
+
+    def transient_lock(src, dest):
+        calls.append(src)
+        if len(calls) <= 2:
+            raise PermissionError("sharing violation")
+        replace(src, dest)
+
+    monkeypatch.setattr(batch.os, "replace", transient_lock)
+    manager._write_queue([{"id": "bv_example"}])
+    assert len(calls) == 4  # two lock retries, primary and backup
+    assert json.loads(path.read_text())["videos"] == manager._read_queue() == [{"id": "bv_example"}]
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+@pytest.mark.parametrize("expire", [False, True])
+def test_queued_image_keeps_one_submission_after_115s(monkeypatch, tmp_path, expire):
+    import types
+    import httpx
+    import batch_engine as be
+
+    clock = [0]
+    methods = []
+    async def skip(seconds):
+        clock[0] += seconds
+    def handle(req):
+        methods.append(req.method)
+        if req.method == "POST":
+            return httpx.Response(202, json={"id": "pending"})
+        assert req.url.path.endswith("/pending")
+        if expire or clock[0] < 180:
+            return httpx.Response(200, json={"status": "queued"})
+        if clock[0] < 240:
+            return httpx.Response(200, json={"status": "in_progress"})
+        return httpx.Response(200, json={"status": "completed", "url": "/frame.webp"})
+
+    client = httpx.AsyncClient
+    monkeypatch.setenv("MUSE_BROWSER_PORT", "18787")
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(handle), **kw))
+    monkeypatch.setattr(be, "time", types.SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(be, "asyncio", types.SimpleNamespace(sleep=skip))
+    monkeypatch.setattr(be, "_download_validated", AsyncMock())
+    task = be.generate_keyframe_image("frame", "http://127.0.0.1:18787", "fixture", str(tmp_path / "f"))
+    if expire:
+        with pytest.raises(be.BrowserImagePending, match="pending"):
+            asyncio.run(task)
+    else:
+        assert asyncio.run(task)["url"].endswith("/frame.webp")
+    assert methods.count("POST") == 1
+
+
+def test_keyframe_retries_lost_reply_with_same_endpoint_and_submission(monkeypatch, tmp_path):
+    import httpx
+    import batch_engine
+
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        if len(requests) == 1:
+            raise httpx.ReadTimeout("")
+        if request.method == "POST":
+            return httpx.Response(202, json={"id": "existing-image"})
+        return httpx.Response(200, json={"status": "failed", "error": "fixture complete"})
+
+    client = httpx.AsyncClient
+    monkeypatch.setenv("MUSE_BROWSER_PORT", "18787")
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(handle), **kw))
+    monkeypatch.setattr(batch_engine.asyncio, "sleep", AsyncMock())
+    with pytest.raises(RuntimeError, match="fixture complete"):
+        asyncio.run(batch_engine.generate_keyframe_image(
+            "A frame", "http://127.0.0.1:18787", "fixture", str(tmp_path / "frame.png")))
+    assert [r.url.path for r in requests] == ["/v1/images/tasks", "/v1/images/tasks", "/v1/images/tasks/existing-image"]
+    assert requests[0].headers["Idempotency-Key"] == requests[1].headers["Idempotency-Key"]
+
+
+def test_browser_video_queue_does_not_consume_render_budget(monkeypatch):
+    import types
+    import httpx
+    import batch_engine as be
+    clock = [0]
+    async def skip(seconds):
+        clock[0] += seconds
+    def handle(req):
+        assert req.method == "GET" and req.url.path == "/v1/videos/same-id"
+        if clock[0] < 1500:
+            return httpx.Response(200, json={"status": "queued"})
+        if clock[0] < 2000:
+            return httpx.Response(200, json={"status": "in_progress"})
+        return httpx.Response(200, json={"status": "completed", "url": "/clip.mp4"})
+    monkeypatch.setattr(be, "time", types.SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(be, "asyncio", types.SimpleNamespace(sleep=skip))
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            return await be.poll_video_task(client, "same-id", "https://muse.test", {}, 8, browser_task=True)
+    assert asyncio.run(run()) == "https://muse.test/clip.mp4"
+
+
+def test_browser_reconnects_after_socket_drop_and_prolonged_gateway_outage(monkeypatch):
+    import batch_engine
+    import httpx
+
+    async def exercise():
+        paths, notices = [], []
+        async def handler(reader, writer):
+            request = await reader.readuntil(b"\r\n\r\n")
+            paths.append(request.splitlines()[0])
+            if len(paths) > 1:
+                body = b'{"status":"completed","url":"/film.mp4"}'
+                status = b"503 Unavailable" if len(paths) <= 16 else b"200 OK"
+                writer.write(b"HTTP/1.1 " + status + b"\r\nConnection: close\r\n\r\n" + body)
+                await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        async with await asyncio.start_server(handler, "127.0.0.1", 0) as server:
+            base = "http://127.0.0.1:" + str(server.sockets[0].getsockname()[1])
+            async with httpx.AsyncClient(trust_env=False) as client:
+                # Keep network I/O real, skip only the poller's backoff.
+                import types
+                monkeypatch.setattr(batch_engine, "asyncio", types.SimpleNamespace(sleep=AsyncMock()))
+                result = await asyncio.wait_for(batch_engine.poll_video_task(
+                    client, "same-id", base, {}, 8, lambda _, msg: notices.append(msg),
+                    browser_task=True,
+                ), 15)
+                assert result == base + "/film.mp4"
+        assert paths == [b"GET /v1/videos/same-id HTTP/1.1"] * 17
+        assert "Đang kết nối lại" in notices[0] and "Đã kết nối lại" in notices[-1]
+
+    asyncio.run(exercise())
+
+
+def test_resumed_scene_only_polls_its_saved_video_task(monkeypatch, tmp_path):
+    import batch_engine
+    client = AsyncMock()
+    poll = AsyncMock(side_effect=RuntimeError("Đã tìm lại lượt cũ"))
+    monkeypatch.setattr(batch_engine, "poll_video_task", poll)
+    result = asyncio.run(batch_engine.process_scene(
+        client, {"index": 8, "prompt": "A single take", "duration": 8, "voice_mode": "native"},
+        asyncio.Semaphore(1), "http://127.0.0.1:18787", "fixture", str(tmp_path), "ai_voice",
+        muse_provider="browser", raw_only=True, resume_browser_task="saved-id",
+    ))
+    client.post.assert_not_awaited()
+    assert poll.await_args.args[1] == "saved-id"
+    assert result["error"] == "Đã tìm lại lượt cũ"
+
+
+@pytest.mark.parametrize("disconnect", ["submit", "poll"])
+def test_studio_keeps_browser_render_identity_after_a_connection_loss(monkeypatch, tmp_path, disconnect):
+    import batch_engine
+    import httpx
+
+    url = "http://127.0.0.1:18787/v1/videos"
+    response = httpx.Response(202, json={"id": "browser-clip"}, request=httpx.Request("POST", url))
+    client = AsyncMock()
+    client.post.side_effect = [httpx.ReadTimeout("timeout"), response] if disconnect == "submit" else [response]
+    finished = RuntimeError("Kết thúc mô phỏng.")
+    poll = AsyncMock(side_effect=[finished] if disconnect == "submit"
+                     else [httpx.NetworkError("Connection reset"), finished])
+    monkeypatch.setattr(batch_engine, "poll_video_task", poll)
+    monkeypatch.setattr(batch_engine.asyncio, "sleep", AsyncMock())
+
+    out = asyncio.run(batch_engine.process_scene(
+        client=client, scene={"index": 1, "prompt": "One scene", "duration": 8, "voice_mode": "native"},
+        sem=asyncio.Semaphore(1), base_url="http://127.0.0.1:18787", api_key="fixture",
+        output_dir=str(tmp_path), voice="ai_voice", muse_provider="browser", raw_only=True,
+    ))
+
+    assert out["error"] == str(finished)
+    assert client.post.await_count == (2 if disconnect == "submit" else 1)
+    assert {call.args[1] for call in poll.await_args_list} == {"browser-clip"}
+    keys = [call.kwargs["headers"].get("Idempotency-Key") for call in client.post.await_args_list]
+    assert len(set(keys)) == 1 and len(keys[0]) == 32
 
 
 @pytest.mark.parametrize("ready", [True, False])
