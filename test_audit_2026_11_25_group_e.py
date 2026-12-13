@@ -263,13 +263,14 @@ async def _call_middleware(mw, path, query=b"", headers=None, client=("127.0.0.1
 
 
 def test_rate_limit_bucket_purge(monkeypatch):  # [RED-OLD]
-    monkeypatch.setattr(app_module, "_rate_limit_buckets", {})
-    stale = {f"10.0.0.{i}": [0.0, 1] for i in range(10001)}
-    monkeypatch.setattr(app_module, "_rate_limit_buckets", stale)
     mw = app_module._RateLimitMiddleware(_dummy_asgi())
+    # A freshly booted CI worker may have less than one window of uptime.
+    expired_at = time.monotonic() - mw.window - 1
+    stale = {f"10.0.0.{i}": [expired_at, 1] for i in range(10001)}
+    monkeypatch.setattr(app_module, "_rate_limit_buckets", stale)
     status, _ = asyncio.run(_call_middleware(mw, "/api/health"))
     assert status == 200
-    # Bucket het han (window 60s, start=0.0) phai duoc don, khong ro ri RAM.
+    # Bucket het han phai duoc don, khong ro ri RAM.
     assert len(app_module._rate_limit_buckets) < 1000
 
 

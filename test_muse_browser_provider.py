@@ -1,4 +1,5 @@
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -482,7 +483,15 @@ def test_quick_video_sends_locked_speakers_and_sources(monkeypatch, provider):
     assert "[INNER MONOLOGUE · ALL VISIBLE LIPS CLOSED] An:" in voice
 
 
-def test_launch_muse_chrome_workers_invokes_explorer_on_bat(monkeypatch):
+@pytest.fixture
+def windows_studio(monkeypatch):
+    # Keep pathlib on the host platform while testing Studio's Windows branch.
+    windows_os = SimpleNamespace(**vars(studio.os))
+    windows_os.name = "nt"
+    monkeypatch.setattr(studio, "os", windows_os)
+
+
+def test_launch_muse_chrome_workers_invokes_explorer_on_bat(monkeypatch, windows_studio):
     import subprocess
 
     calls = []
@@ -491,7 +500,6 @@ def test_launch_muse_chrome_workers_invokes_explorer_on_bat(monkeypatch):
         calls.append(args)
         return object()
 
-    monkeypatch.setattr(studio.os, "name", "nt")
     monkeypatch.setattr(studio, "_get_windows_desktop_name", lambda: "Default")
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
 
@@ -509,11 +517,10 @@ def test_launch_muse_chrome_workers_invokes_explorer_on_bat(monkeypatch):
     assert calls[0][1].endswith("start_muse_browsers_silent.bat")
 
 
-def test_launch_muse_chrome_workers_refuses_hidden_desktop(monkeypatch):
+def test_launch_muse_chrome_workers_refuses_hidden_desktop(monkeypatch, windows_studio):
     import subprocess
 
     calls = []
-    monkeypatch.setattr(studio.os, "name", "nt")
     monkeypatch.setattr(studio, "_get_windows_desktop_name", lambda: "exebox-hidden")
     monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: calls.append(a))
 
