@@ -779,7 +779,11 @@ def create_srt(
 
             onset = 0.0
             offset = dur
-            if media_p and os.path.exists(media_p):
+            # Timings from speech recognition on the normalized clip are
+            # already in output time. Do not apply playback speed twice.
+            if r.get("_cue_bounds"):
+                onset, offset = r["_cue_bounds"]
+            elif media_p and os.path.exists(media_p):
                 sp_start, sp_end, total_d = detect_audio_speech_bounds(media_p)
                 if sp_end > sp_start:
                     speed = speed_factors[i] if speed_factors else 1.0
@@ -2140,6 +2144,18 @@ def add_transition_sfx(
     return output_video
 
 
+def _publish_thumbnail(image, output_path: str):
+    """Readers must see either the previous JPEG or the completed new one."""
+    target = Path(output_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        image.convert("RGB").save(tmp, "JPEG", quality=93, optimize=True)
+        os.replace(tmp, target)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def generate_smart_thumbnail(
     video_path: str,
     output_path: str,
@@ -2147,7 +2163,22 @@ def generate_smart_thumbnail(
     aspect_ratio: str = "16:9",
 ) -> str:
     """Tự động chọn khung hình sắc nét và đủ sáng nhất trong video để xuất Thumbnail YouTube/TikTok kèm tiêu đề."""
-    from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageStat
+    from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageStat, ImageOps
+
+    ar_key = _normalize_aspect_key(aspect_ratio)
+    target_size = {"9:16": (1080, 1920), "1:1": (1080, 1080)}.get(ar_key, (1280, 720))
+    # Per-project finished artwork has its own typography. Preserve it on re-export.
+    artwork = Path(output_path).with_suffix(".cover.png")
+    if artwork.is_file():
+        try:
+            with Image.open(artwork) as cover:
+                if (cover.format == "PNG" and cover.width * cover.height <= 25_000_000
+                        and abs(cover.width / cover.height / (target_size[0] / target_size[1]) - 1) < 0.01):
+                    fitted = ImageOps.fit(cover.convert("RGB"), target_size, Image.Resampling.LANCZOS)
+                    _publish_thumbnail(fitted, output_path)
+                    return output_path
+        except (OSError, ValueError, Image.DecompressionBombError):
+            pass  # Fall back to the video if the supplied artwork is damaged.
 
     dur = get_media_duration(video_path)
     if dur <= 0.2:
@@ -2183,8 +2214,6 @@ def generate_smart_thumbnail(
     if best_img is None:
         raise RuntimeError("Không trích được khung hình từ video để tạo thumbnail.")
 
-    ar_key = _normalize_aspect_key(aspect_ratio)
-    target_size = {"9:16": (1080, 1920), "1:1": (1080, 1080)}.get(ar_key, (1280, 720))
     tw, th = target_size
     sw, sh = best_img.size
     scale = max(tw / sw, th / sh)
@@ -2244,8 +2273,7 @@ def generate_smart_thumbnail(
             draw.text((x + 3, y + 3), line_txt, font=font, fill=(0, 0, 0, 215))
             draw.text((x, y), line_txt, font=font, fill=(255, 224, 92, 255) if li == 0 else (255, 255, 255, 255))
 
-    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-    canvas.convert("RGB").save(output_path, "JPEG", quality=92)
+    _publish_thumbnail(canvas, output_path)
     return output_path
 
 

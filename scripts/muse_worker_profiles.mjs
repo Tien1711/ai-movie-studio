@@ -8,9 +8,13 @@ const workers = ['1234', '1231', 'a', '1232', '1233'];
 // recovering while still online. Opening another copy won't help in that case.
 export function missingWorkers(cache, profiles, recovery = false) {
   const result = [];
-  for (const name of workers) {
-    if (recovery && profiles.filter(p => p.name === name && p.online === false).length !== 1) continue;
-    if (profiles.some(p => p.name === name && p.online)) continue;
+  const names = recovery ? new Set(profiles.map(p => p.name)) : workers;
+  for (const name of names) {
+    if (typeof name !== 'string' || !name.trim()) continue;
+    const matchesName = profiles.filter(p => p.name === name);
+    if (recovery && matchesName.length !== 1) continue;
+    if (recovery && matchesName[0].online !== false) continue;
+    if (matchesName.some(p => p.online)) continue;
     const matches = Object.entries(cache).filter(([folder, profile]) =>
       /^Profile [0-9]+$/.test(folder) && profile.name === name);
     if (matches.length === 1) result.push(matches[0][0].slice(8));
@@ -37,5 +41,5 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     if (recovery) process.exit(1);
     console.error('Gateway unavailable. Starting configured Muse profiles.');
   }
-  for (const number of missingWorkers(cache, profiles, recovery)) console.log(number);
+  for (const number of missingWorkers(cache, profiles, recovery || profiles.length > 0)) console.log(number);
 }

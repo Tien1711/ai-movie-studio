@@ -13,6 +13,8 @@ import os
 import re
 import sys
 import asyncio
+import json
+import time
 import tempfile
 import threading
 import subprocess
@@ -21,6 +23,7 @@ from pathlib import Path
 from typing import Optional, Dict, Any, List
 
 import imageio_ffmpeg
+import studio_resources
 
 # Setup pydub ffmpeg path safely to prevent warnings
 try:
@@ -605,8 +608,70 @@ async def _silent_fallback_or_raise(output_path: str, estimated_dur: float) -> f
         raise RuntimeError("Silent audio fallback thất bại (ffmpeg lỗi, không có file audio).")
     return fb_dur
 
+_LOCAL_ENGINES = {VieNeuEngine.synthesize: "vieneu", OmniVoiceEngine.synthesize: "omni"}
+_LOCAL_SLOT = threading.BoundedSemaphore(1)
+
+
+def _local_voice_worker():
+    # Receive the script via a private, inherited file handle, never in argv.
+    request = json.loads(sys.stdin.buffer.read())
+    engine = {"vieneu": VieNeuEngine, "omni": OmniVoiceEngine}[request["engine"]]
+    if not engine.synthesize(**request["options"]):
+        raise RuntimeError("Không tạo được giọng đọc")
+
+
+async def _isolated_voice(name, output_path, timeout, **kwargs):
+    """A timed-out model must release memory before another model starts."""
+    output = Path(output_path).resolve()
+    deadline = time.monotonic() + timeout
+    while not _LOCAL_SLOT.acquire(blocking=False):
+        if time.monotonic() >= deadline:
+            raise asyncio.TimeoutError("Đang chờ bộ tổng hợp giọng đọc")
+        await asyncio.sleep(.05)
+    try:
+        available = studio_resources.free_mb()
+        if name == "omni" and available is not None and available < 5120:
+            raise RuntimeError("OmniVoice cần thêm RAM, chuyển sang giọng dự phòng.")
+        with tempfile.TemporaryDirectory(dir=output.parent, prefix=".tts-") as tmp:
+            target = Path(tmp) / ("voice" + output.suffix)
+            if kwargs.get("ref_audio"):
+                kwargs["ref_audio"] = str(Path(kwargs["ref_audio"]).resolve())
+            request = {"engine": name, "options": dict(kwargs, output_path=str(target))}
+            with tempfile.TemporaryFile() as data, tempfile.TemporaryFile() as errors:
+                data.write(json.dumps(request).encode())
+                data.seek(0)
+                proc = subprocess.Popen(
+                    [sys.executable, str(Path(__file__).resolve()), "--local-voice"],
+                    stdin=data, stdout=subprocess.DEVNULL, stderr=errors,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    env={**os.environ, "OMP_NUM_THREADS": "2", "MKL_NUM_THREADS": "2",
+                         "PYTHONUTF8": "1"})
+                try:
+                    while proc.poll() is None:
+                        if time.monotonic() >= deadline:
+                            raise asyncio.TimeoutError(f"{name} vượt hạn {timeout:g}s")
+                        await asyncio.sleep(.05)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                if proc.returncode or not target.is_file():
+                    errors.seek(max(0, errors.tell()-500))
+                    detail = errors.read().decode("utf8", "replace").strip().splitlines()
+                    raise RuntimeError(f"{name}: " + (detail[-1][:200] if detail else "Không có âm thanh"))
+            duration = await asyncio.to_thread(get_media_duration, str(target))
+            if not duration or duration <= .2:
+                raise RuntimeError("Giọng đọc bị trống hoặc không giải mã được.")
+            os.replace(target, output)
+            return duration
+    finally:
+        _LOCAL_SLOT.release()
+
+
 async def _synthesize_threaded(engine, output_path: str, timeout: float, **kwargs) -> float:
     """Publish audio only after this attempt completes within its timeout."""
+    if engine in _LOCAL_ENGINES:
+        return await _isolated_voice(_LOCAL_ENGINES[engine], output_path, timeout, **kwargs)
     output = Path(output_path)
     staging = None
     lock = threading.Lock()
@@ -783,3 +848,7 @@ async def synthesize_voice(
             if not allow_silent_fallback:
                 raise RuntimeError(f"Edge-TTS thất bại cho giọng '{voice}': {_err_str(e)}") from e
             return await _silent_fallback_or_raise(output_path, estimated_dur)
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["--local-voice"]:
+    _local_voice_worker()

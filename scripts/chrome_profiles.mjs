@@ -59,6 +59,7 @@ export class ChromeProfiles {
       }
     }
     this.online = new Map();
+    this.missingTurnUntil = new Map();
     this.pending = new Map();
     this.receipts = new Map();
     this.pairing = null;
@@ -132,19 +133,27 @@ export class ChromeProfiles {
   // Lease one idle ready profile. `affinity` (e.g. a film id) is a soft preference: the same
   // film keeps its browser while that browser is idle, otherwise the least recently used
   // idle profile takes the work so a single film can still fan out across browsers.
-  acquire(affinity, taken) {
+  acquire(affinity, taken, estimatedMs = null) {
     const available = this.readyProfiles().filter(({ id }) => !taken.has(id) && !this.pending.has(id));
     // Prefer builds that can collect detached players. Older workers can
     // still take additional jobs when all updated profiles are occupied.
     const current = available.filter(({ id }) => {
       const version = this.online.get(id)?.extensionVersion;
-      return version && version.localeCompare('1.5.31', 'en', { numeric: true }) >= 0;
+      return version && version.localeCompare('1.5.32', 'en', { numeric: true }) >= 0;
     });
     const free = current.length ? current : available;
     if (!free.length) return null;
     const preferred = affinity ? this.affinity.get(affinity) : undefined;
+    // Preserve sticky sessions, sample new workers and bound starvation on slow ones.
+    const now = Date.now();
+    const rank = ({ id }) => {
+      const last = this.lastUsed.get(id) ?? 0;
+      if (!estimatedMs?.size) return last;
+      if (!last || now - last >= 300000) return last - now;
+      return estimatedMs.get(id) ?? 0;
+    };
     const chosen = free.find(({ id }) => id === preferred)
-      || free.reduce((best, item) => ((this.lastUsed.get(item.id) ?? 0) < (this.lastUsed.get(best.id) ?? 0) ? item : best));
+      || free.reduce((best, item) => rank(item) < rank(best) ? item : best);
     this.lastUsed.set(chosen.id, Date.now());
     if (affinity) {
       this.affinity.delete(affinity);
@@ -178,12 +187,40 @@ export class ChromeProfiles {
     return this.list();
   }
 
+  waitingForComposer(id, now = Date.now()) {
+    const job = this.pending.get(id), status = this.online.get(id);
+    // Only an unleased job can change documents. A saved thread always
+    // resumes as a read-only lookup, including after a gateway restart.
+    return !!job && !!(job.refreshTab || job.thread) && !job.leasedTo && !job.needsApproval
+      && !job.waitingForLogin && job.deadlineAt > now + 5000
+      && !job.writing && !job.mediaSize && status?.missingSince != null
+      && now - status.seen < 15000 && now - status.missingSince >= 12000
+      && !status.ready && !status.blocked && status.availability === 'composer_missing';
+  }
+
+  claimComposerRecovery(id) {
+    if (!this.pool || !this.waitingForComposer(id)) return false;
+    const job = this.pending.get(id);
+    const phase = job.thread ? 'observe' : 'prepare';
+    if (job.repairRequested === phase) return false;
+    job.repairRequested = phase;
+    job.repairRequestedAt = Date.now();
+    return true;
+  }
+
   readiness(id) {
     const status = this.online.get(id);
-    const online = !!status && Date.now() - status.seen < this.onlineTtlMs;
+    // An idle tab polls every 0.8–4s. Don't lease a new job to a closed
+    // browser while still allowing a running upload its full recovery window.
+    const age = status ? Date.now() - status.seen : Infinity;
+    const active = this.pending.has(id);
+    const online = age < (active ? this.onlineTtlMs : Math.min(this.onlineTtlMs, 45000));
+    const fresh = active || age < 15000;
     const reload = online && (status.protocol !== PROFILE_PROTOCOL || (this.chatMode === 'main' && !status.mainChat));
     const recovering = this.recovering.has(id) || this.pending.get(id)?.reconnecting === true;
-    return { online, ready: online && !reload && !recovering && status.ready,
+    const cooldown = (this.missingTurnUntil.get(id) || 0) - Date.now();
+    return { online, ready: online && fresh && !reload && !recovering && cooldown <= 0 && status.ready,
+      ...(cooldown > 0 ? { retry_after_ms: cooldown } : {}),
       ...(reload ? { reload: true } : {}), ...(recovering ? { recovering: true } : {}) };
   }
 
@@ -195,7 +232,7 @@ export class ChromeProfiles {
       profiles: this.saved.profiles.map(({ id, name }) => {
         const job = this.pending.get(id);
         const status = this.readiness(id);
-        const availability = this.online.get(id)?.availability;
+        const availability = status.retry_after_ms ? 'turn_missing' : this.online.get(id)?.availability;
         return {
           id,
           name,
@@ -203,6 +240,7 @@ export class ChromeProfiles {
           ...(this.online.get(id)?.extensionVersion ? { extension_version: this.online.get(id).extensionVersion } : {}),
           ...(this.online.get(id)?.recoveryAware ? { recovery_aware: true } : {}),
           ...(status.online && !status.ready && availability ? { availability } : {}),
+          ...(Number.isInteger(this.online.get(id)?.museTabs) ? { muse_tabs: this.online.get(id).museTabs } : {}),
           ...(job ? { busy: true, ...(job.stage ? { stage: job.stage } : {}) } : {}),
         };
       }),
@@ -302,7 +340,7 @@ export class ChromeProfiles {
   }
 
   poll(id, { tab, ready, protocol, needsApproval, mainChat, stage, watchdog, blocked, availability,
-    resumeCapable, activeId, activeThread, turnEvidence, extensionVersion, refreshBeforeSend }) {
+    resumeCapable, activeId, activeThread, turnEvidence, extensionVersion, refreshBeforeSend, museTabs }) {
     const now = Date.now();
     const existing = this.pending.get(id);
     // The background worker reports liveness independently. It never renews or
@@ -313,6 +351,12 @@ export class ChromeProfiles {
       }
       if (existing?.resumable && existing.reconnecting && !existing.needsApproval
           && !existing.waitingForLogin && !existing.writing) {
+        // A watchdog reload every 25s can starve the 32s read-only probe.
+        // Only extend the grace window while this document still polls.
+        const status = this.online.get(id);
+        if (existing.repairRequested === 'observe' && !existing.leasedTo
+            && status?.availability === 'composer_missing' && now - status.seen < 15000
+            && now - existing.repairRequestedAt < 45000) return { command: null, hold: true };
         return { command: null, hold: true, ...this.recoverySignal(id, now) };
       }
       if (existing?.leasedTo || this.online.get(id)?.blocked) return { command: null, hold: true };
@@ -328,7 +372,7 @@ export class ChromeProfiles {
     // A restored command has no valid upload lease. Let an old document restart
     // observation from byte zero before it can send another chunk.
     if (existing?.thread && !existing.leasedTo && activeId) {
-      return { command: null, ...(needsApproval ? {} : this.recoverySignal(id, now)) };
+      return { command: null, ...(needsApproval ? {} : { ...this.recoverySignal(id, now), releaseLease: true }) };
     }
     if (existing?.leasedTo && existing.leasedTo !== tab && !(canResume && existing.reconnecting)) {
       if (existing.resumable && existing.reconnecting && compatible && resumeCapable === true
@@ -345,7 +389,23 @@ export class ChromeProfiles {
     // Allow one refresh of that same document, never a new or leased tab.
     if (recovery && (tab !== recovery.tab || existing || needsApproval || activeId
         || availability !== 'busy_page' || !isBlocked)) this.busyRecovery.delete(id);
+    const previous = this.online.get(id);
+    const waiting = (existing?.refreshTab || existing?.thread) && !existing.leasedTo;
+    const missing = (!existing || waiting) && !isBlocked && !activeId && !needsApproval && compatible
+      && ready === false && availability === 'composer_missing';
+    const missingSince = missing && previous && now - previous.seen < 45000
+      ? previous.missingSince ?? now : now;
+    // Keep a live composer in place. A document change or a polling gap
+    // invalidates the observation. The worker still checks the editor,
+    // connection banner, approvals and drafts immediately before sending.
+    const steady = ready === true && !isBlocked && compatible && availability === 'ready'
+      && !activeId && !needsApproval && museTabs === 1;
+    const steadySince = steady && previous?.tab === tab && now - previous.seen < 15000
+      ? previous.steadySince ?? now : now;
     this.online.set(id, { tab, ready: !isBlocked && (ready === true || !!existing?.leasedTo),
+      ...(steady ? { steadySince } : {}),
+      ...(missing ? { missingSince } : {}),
+      ...(Number.isSafeInteger(museTabs) && museTabs >= 0 ? { museTabs } : {}),
       blocked: isBlocked, recoveryAware: typeof blocked === 'boolean',
       availability: AVAILABILITY.has(availability) ? availability : undefined,
       extensionVersion: typeof extensionVersion === 'string' && /^\d+(\.\d+){1,3}$/.test(extensionVersion) ? extensionVersion : undefined,
@@ -359,6 +419,7 @@ export class ChromeProfiles {
       existing.needsApproval = needsApproval === true;
       if (typeof stage === 'string' && stage.trim()) existing.stage = stage.trim().slice(0, 140);
       if (existing.resumable && activeId === existing.command.id) {
+        existing.activeAt = now;
         const thread = museThread(activeThread);
         if (existing.thread && activeThread) existing.missingScans = 0;
         if (existing.thread && turnEvidence === 'reply' && !existing.replySeen) {
@@ -368,6 +429,30 @@ export class ChromeProfiles {
         if (existing.thread && thread && thread !== existing.thread) {
           existing.checkpoint?.(thread, existing.deadlineAt);
           existing.thread = thread;
+        }
+        // A restored attachment can mount a permanent zero-size preview.
+        // Permit one fresh read of the same turn after sustained evidence,
+        // never during generation, approval or an upload.
+        const poster = existing.readOnlyLease && existing.command.kind === 'video'
+          && thread && thread === existing.thread && turnEvidence === 'reply'
+          && !existing.writing && !existing.mediaSize && !existing.needsApproval
+          && ready === true && !isBlocked && !existing.posterRetried
+          && typeof stage === 'string' && stage.startsWith('Đang kiểm tra kết quả video (thẻ=video, nguồn=0,')
+          && stage.includes('wrap=wrapper/ready/poster') && stage.endsWith('/0/0/NaN)');
+        if (!poster || existing.posterStage !== stage) {
+          existing.posterStage = poster ? stage : null;
+          existing.posterSince = now;
+        } else if (now - existing.posterSince >= 60000 && now + 60000 < existing.deadlineAt) {
+          const signal = this.recoverySignal(id, now);
+          if (signal.recover) {
+            existing.posterRetried = true;
+            existing.leasedTo = null;
+            existing.reconnecting = true;
+            existing.repairRequested = null;
+            existing.command.prompt = '';
+            existing.stage = 'Đang mở lại thẻ video chưa tải được dữ liệu';
+            return { command: null, hold: true, releaseLease: true, ...signal };
+          }
         }
         existing.reconnecting = false;
         existing.waitingForLogin = false;
@@ -383,7 +468,24 @@ export class ChromeProfiles {
       this.recovering.delete(id);
     }
     const isReady = this.readiness(id).ready;
-    if (existing?.thread && !existing.leasedTo && canResume && !activeId) {
+    // A completed marker scan in a populated history can also be resumed
+    // without an editor. Never treat an empty chat as evidence of a send.
+    const canScan = existing?.missingScans > 0 && existing.missingScans <= 2
+      && existing.missingScans !== existing.probedScan && !existing.replySeen
+      && existing.command.chatMode === 'main' && existing.historyLoaded
+      && typeof extensionVersion === 'string' && /^1\.5\.\d+$/.test(extensionVersion)
+      && Number(extensionVersion.split('.')[2]) >= 39;
+    const readWithoutInput = missing && existing?.repairRequested === 'observe'
+      && existing.resumable && resumeCapable === true && ((existing.replySeen && !existing.readProbed) || canScan)
+      && existing.command.kind === 'video' && !existing.writing
+      && !existing.mediaSize && !existing.needsApproval && !existing.waitingForLogin
+      && now - missingSince >= 32000 && existing.deadlineAt > now + 35000;
+    if (existing?.thread && !existing.leasedTo && (canResume || readWithoutInput) && !activeId) {
+      if (readWithoutInput) {
+        if (canScan) existing.probedScan = existing.missingScans;
+        else existing.readProbed = true;
+        existing.command.prompt = '';
+      }
       // Give old builds an idle poll between observation attempts, so their
       // built-in local update check can run even with a long batch waiting.
       const legacyVideo = existing.command.kind === 'video' && /^1\.5\.2[0-9]$/.test(extensionVersion);
@@ -391,6 +493,9 @@ export class ChromeProfiles {
         existing.updateUntil ??= now + 6000;
         if (now < existing.updateUntil) return { command: null };
       }
+      // Recollecting a missing local file reuses its original marker. A prior
+      // successful upload receipt must not swallow the new upload's result.
+      if (this.receipts.get(id)?.command === existing.command.id) this.receipts.delete(id);
       existing.leasedTo = tab;
       existing.resumable = true;
       existing.reconnecting = false;
@@ -410,8 +515,15 @@ export class ChromeProfiles {
       this._notifyReady();
     }
     if (!existing?.leasedTo && !isReady && !isBlocked) {
+      if (this.missingTurnUntil.get(id) > now) return { command: null };
       if (!this.notReadySince.has(id)) this.notReadySince.set(id, now);
       const staleDuration = now - this.notReadySince.get(id);
+      // Give a slow idle page time to hydrate. Repeated reloads at a fixed
+      // interval can keep it on the splash screen indefinitely.
+      if (!existing && missing && !this.recovering.has(id) && this.lastRecoverSent.has(id)) {
+        const backoff = Math.min(180000, this.recoverCooldownMs * (staleDuration >= 90000 ? 6 : 3));
+        if (now - this.lastRecoverSent.get(id) < backoff) return { command: null };
+      }
       if (this.recovering.has(id) || this.wakeRequestedUntil > now || staleDuration >= this.notReadyRecoverMs) {
         return { command: null, ...this.recoverySignal(id, now) };
       }
@@ -419,7 +531,10 @@ export class ChromeProfiles {
     }
     if (!existing) return { command: null };
     if (existing.leasedTo) {
-      if (!canResume || activeId) return { command: null };
+      // A second idle poll may race the first response. Do not hand out
+      // another send or discard an upload already owned by this document.
+      if (!canResume || activeId || (existing.singleDelivery && existing.leasedTo === tab
+          && !existing.reconnecting && (!existing.thread || existing.mediaSize))) return { command: null };
       if (existing.mediaSize) {
         this.mediaFiles.discard(existing.command.id);
         existing.mediaSize = 0;
@@ -427,6 +542,9 @@ export class ChromeProfiles {
       }
       existing.leasedTo = tab;
       existing.waitingForLogin = false;
+      existing.leasedAt = now;
+      existing.activeAt = null;
+      existing.reconnecting = false;
       return { command: this.resumableCommand(existing, now) };
     }
     if (!isReady) return { command: null };
@@ -434,6 +552,7 @@ export class ChromeProfiles {
     // new command, let an idle, unfocused and empty tab renew its session.
     // Keep the original queue entry and deadline. Never reload a running turn.
     if (!existing.thread && refreshBeforeSend === true && availability === 'ready'
+        && (existing.refreshTab || !steady || now - steadySince < 20000)
         && !activeId && !needsApproval && !isBlocked && resumeCapable === true
         && (!existing.refreshTab || existing.refreshTab === tab)) {
       existing.refreshTab = tab;
@@ -442,14 +561,19 @@ export class ChromeProfiles {
     }
     if (existing.refreshTab === tab) return { command: null, hold: true };
     existing.leasedTo = tab;
+    existing.leasedAt = now;
+    existing.singleDelivery = typeof extensionVersion === 'string'
+      && extensionVersion.localeCompare('1.5.32', 'en', { numeric: true }) >= 0;
     existing.resumable = resumeCapable === true;
     return { command: existing.resumable ? this.resumableCommand(existing, now) : existing.command };
   }
 
   resumableCommand(job, now) {
     const { command, thread, deadlineAt } = job;
+    job.readOnlyLease = !!thread;
     const { files, ...details } = command;
     return { ...details, resumeSupported: true, resumeChat: !command.kind, timeoutMs: Math.max(0, Math.min(command.timeoutMs, deadlineAt - now)),
+      ...(command.kind === 'video' ? { lookupMs: job.finalLookup ? 45000 : 30000 } : {}),
       ...(thread ? { resumeThread: thread } : { files }) };
   }
 
@@ -517,12 +641,34 @@ export class ChromeProfiles {
     // but never click Send again or tie up an idle account for twenty minutes.
     const oldLookupMiss = data.recoverTab === true && data.error?.startsWith?.('Muse chưa xác nhận đã gửi yêu cầu.')
       && /^Tìm mã lượt Muse \([1-9]\d* lượt hiển thị,/.test(pending.stage || '');
-    if (pending.resumable && pending.thread && (data.markerMissing || oldLookupMiss) && !pending.replySeen
+    // /thread/new is a draft route, not a durable conversation. Reopening it
+    // can produce an empty history forever. Only count completed read-only
+    // scans, never an empty main chat, a running response or a login screen.
+    const emptyDraft = pending.readOnlyLease && pending.command.chatMode === 'side'
+      && /^https:\/\/muse\.ai\/thread\/new\/?(?:\?|$)/.test(pending.thread || '')
+      && data.recoverTab === true && (data.emptyDraft === true ||
+        (data.emptyDraft === undefined && data.error?.startsWith?.('Muse chưa xác nhận đã gửi yêu cầu.')
+          && /^Tìm mã lượt Muse \(0 lượt hiển thị,/.test(pending.stage || '')))
+      && !pending.waitingForLogin && !pending.needsApproval;
+    if (pending.resumable && pending.thread && (data.markerMissing || oldLookupMiss || emptyDraft) && !pending.replySeen
         && !pending.mediaSize && data.observeAgain && !data.needsApproval) {
       pending.missingScans = (pending.missingScans || 0) + 1;
-      if (pending.missingScans >= 2) {
-        data = { ...data, observeAgain: false, recoverTab: false,
-          error: 'Không tìm thấy mã lượt gửi sau hai lần đọc lại lịch sử. Kiểm tra Muse trước khi tạo lại.' };
+      pending.historyLoaded = !!(data.markerMissing || oldLookupMiss);
+      const version = this.online.get(id)?.extensionVersion;
+      const canPage = version && version.localeCompare('1.5.34', 'en', {numeric:true}) >= 0;
+      if (pending.missingScans >= 2 && !pending.finalLookup && canPage &&
+          pending.command.kind === 'video' && Date.now() + 55000 < pending.deadlineAt) {
+        // One final, wider read on the same browser, with no new Send lease.
+        pending.finalLookup = true;
+        pending.note?.('finalLookupAt');
+        pending.command.prompt = '';
+      } else if (pending.missingScans >= 2) {
+        // A healthy composer heartbeat is insufficient evidence that sends work.
+        // Yield to other profiles, without re-submitting an ambiguous request.
+        this.missingTurnUntil.set(id, Date.now() + 90_000);
+        data = { ...data, observeAgain: false, recoverTab: false, lookupExhausted: true,
+          error: 'Không tìm thấy mã lượt gửi sau ' + (pending.finalLookup ? 'ba' : 'hai') +
+            ' lần đọc lại lịch sử. Kiểm tra Muse trước khi tạo lại.' };
       }
     }
     if (pending.resumable && pending.thread && (pending.command.kind || data.observeAgain) && !data.needsApproval
@@ -533,7 +679,8 @@ export class ChromeProfiles {
       pending.lastChunk = null;
       pending.leasedTo = null;
       pending.reconnecting = true;
-      pending.stage = 'Đang tìm lại kết quả trong lượt Muse đã gửi';
+      pending.stage = pending.finalLookup ? 'Đang dò lịch sử lần cuối, giữ nguyên mã cũ'
+          : 'Đang tìm lại kết quả trong lượt Muse đã gửi';
       return { accepted: true };
     }
     clearTimeout(pending.timer);
@@ -573,6 +720,7 @@ export class ChromeProfiles {
       timedOut: data.timedOut === true,
       needsApproval: data.needsApproval === true,
       retryable: recoveryScheduled && pending.resumable && !pending.thread,
+      lookupExhausted: data.lookupExhausted === true && !!pending.thread,
     });
     return { accepted: true, ...(recoveryScheduled ? { recoveryScheduled: true } : {}) };
   }
@@ -667,7 +815,9 @@ export class ChromeProfiles {
               clearInterval(watchdog);
               return;
             }
-            const lastSeen = job.leasedTo ? (this.online.get(id)?.seen || createdAt) : createdAt;
+            const lastSeen = job.leasedTo
+              ? (!job.thread && job.resumable ? job.activeAt || job.leasedAt || createdAt : this.online.get(id)?.seen || createdAt)
+              : createdAt;
             if (!job.writing && Date.now() - lastSeen > this.staleLeaseMs) {
               if (job.resumable) {
                 if (!job.reconnecting) {
@@ -699,6 +849,7 @@ export class ChromeProfiles {
             leasedTo: null,
             deadlineAt,
             checkpoint: recovery.checkpoint, note: recovery.note, replySeen: !!recovery.replySeen,
+            finalLookup: !!recovery.finalLookup, missingScans: recovery.finalLookup ? 2 : 0,
             thread: recovery.thread,
             resumable: !!recovery.thread,
             reconnecting: !!recovery.thread,

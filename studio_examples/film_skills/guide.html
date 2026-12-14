@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="vi">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Thư viện phim · Muse Studio</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f6f2e9;color:#242520;font:16px/1.6 "Segoe UI",Arial,sans-serif}button,input,select,a{font:inherit;color:inherit}button,a,select{cursor:pointer}button,a{text-decoration:none}button,input,select,.dl{border:1px solid #d0cabb;background:transparent;padding:.54em .82em;border-radius:6px}button:hover,a:hover{background:#e7e3d7}button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #e77e4b}header{background:#162d2b;color:#fffaf0;border-top:6px solid #e9a06a}header div,main,footer{width:min(1200px,94vw);margin:auto}header div{padding:30px 0 27px}header b,.cap{font:700 12px/1.5 "Segoe UI",Arial;letter-spacing:2px;text-transform:uppercase;color:#a44221}header b{color:#ffc69b}h1,h2,h3,p{margin:0}h1,h2,h3{font-family:Georgia,"Times New Roman",serif;line-height:1.18}h1{font-size:clamp(32px,4.3vw,58px);margin:10px 0}header p{color:#c4d8d5}main{display:grid;grid-template-columns:minmax(290px,32%) minmax(0,1fr);gap:clamp(25px,4vw,70px);padding:30px 0}aside{position:sticky;top:14px;align-self:start}input,select{width:100%;background:#fffdf8}nav{margin-top:10px;overflow:auto;max-height:68vh}nav button{text-align:left;border:none;border-bottom:1px solid #e1dacb;width:100%;display:flex;align-items:baseline;gap:12px;padding:12px 9px;border-radius:0;font-size:15px}nav i{font:normal 13px monospace;color:#9f4927}nav button[aria-pressed=true]{background:#183c37;color:white;border-radius:5px}nav button[aria-pressed=true] i{color:#ffc69b}h2{font-size:clamp(29px,3.4vw,45px);margin:6px 0 12px}h3{font-size:23px;margin:24px 0 8px}article>p{margin:8px 0 12px}#intro{font-size:18px;color:#505950}.example{background:#fffdf8;border-left:4px solid #ba562e;padding:19px 23px;margin:20px 0}.example h3{margin:6px 0}.example p{margin-bottom:14px}.row{display:flex;gap:9px;flex-wrap:wrap;align-items:center}.dl,#copy{background:#183c37;color:white;border-color:#183c37}.dl:hover,#copy:hover{background:#30625a}small,#feedback{font-size:14px;color:#5f6256}.settings{border-block:1px solid #d7d0c3;padding:12px 0;margin:15px 0}.settings strong{color:#20534a}#feedback{display:block;min-height:24px;margin-top:6px}summary{cursor:pointer;font-weight:600}details{margin:18px 0}footer{padding:20px 0 35px;border-top:1px solid #d7d0c3}#mobile{display:none}#counter{display:block;margin-top:6px}#voice{margin:4px 0}.hide{display:none!important}@media(max-width:760px){main{display:block}aside{position:static;margin-bottom:20px}nav{display:none}#mobile{display:block;margin-top:8px}header div{padding:21px 0}.example{padding:15px}}@media print{aside,button,.dl,#feedback{display:none}main{display:block}header{color:#162d2b}header p{color:#222}}
+</style>
+<header><div><b>Muse Studio &nbsp; / &nbsp; Sổ tay đạo diễn</b><h1>Thư viện phim</h1><p>Chọn một skill để xem cách mở phim, dựng cao trào và kiểm tra cảnh cuối.</p></div></header>
+<main><aside><input id="search" type="search" autocomplete="off" aria-label="Tìm skill" placeholder="Tìm thể loại, ví dụ “lich su”"><small id="counter"></small><select id="mobile" aria-label="Chọn skill"></select><nav aria-label="Danh sách skill"></nav></aside>
+<article>
+<div class="cap" id="index"></div><h2 id="title"></h2><p id="intro"></p>
+<div class="settings"><strong id="timing"></strong><div id="style"></div><div id="voice"></div><small>Gợi ý ban đầu. Chọn các thông số này ở Xưởng Skill nếu phù hợp với dự án.</small></div>
+<section class="example"><div class="cap">Ý tưởng để thử</div><h3 id="story"></h3><p id="topic"></p><button id="copy">Sao chép chủ đề</button></section>
+<div id="notes"></div>
+<details><summary>Quy tắc chung về hình và thoại</summary><div id="common"></div></details>
+<div class="row"><a class="dl" id="download">Tải skill .md</a><button id="copySkill">Sao chép skill</button></div><span role="status" id="feedback"></span>
+</article></main>
+<footer><strong>Dùng trong Studio</strong><p>Vào Muse Studio → Xưởng Skill · video dài → Skill cho phim. Chọn tên tương ứng và dán chủ đề. Nếu danh sách đang mở, vào lại Xưởng Skill để cập nhật. Khi cần lập dàn ý cho phim 1–3 phút có skill, chọn rõ “Phim ngắn” trong Mạch truyện. Nếu chưa có skill, nạp một tệp .md hoặc một ZIP con. Không nạp ZIP cả bộ.</p>
+<details><summary>Kiểm tra trước khi dựng cả phim</summary><ol><li>Chốt một câu hỏi mở đầu và hình ảnh kết thúc trả lời nó. Với phim tài liệu, kiểm tra lại từng nguồn.</li><li>Khóa tên, ảnh và giọng nhân vật. Ở phim bộ, dán trạng thái cuối tập trước vào chủ đề tập mới.</li><li>Thử nối hai cảnh liền nhau. Đối chiếu khuôn mặt, trang phục, người cầm vật, hướng mắt và tiếng nền. Nghe riêng thoại để phát hiện giọng sai hoặc câu bị cắt.</li><li>Chọn hình thu nhỏ từ khoảnh khắc có quyết định hoặc vật chứng. Kiểm tra ở kích thước điện thoại, tránh tiết lộ lời giải.</li></ol></details></footer>
+<script>
+const films=/*FILMS*/[];
+const el=id=>document.getElementById(id), nav=document.querySelector("nav");
+const norm=s=>s.normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase().replaceAll("đ","d");
+const put=(id,s)=>{el(id).textContent=s};
+let active=films[0],url;
+function show(item){
+ active=item;
+ const [head,intro,...blocks]=item.text.split("\n\n");
+ put("index","Skill "+item.name.slice(0,2)+" / "+films.length);
+ put("title",head.slice(2));put("intro",intro);
+ put("timing",item.minutes+" phút · "+Math.ceil(item.minutes*60/item.seconds)+" cảnh × "+item.seconds+" giây · "+item.ratio);
+ put("style",item.style_name+" · "+(item.story_mode==="short"?"Phim ngắn":"Theo khối cảnh"));
+ put("voice",item.dialogue_only?"Bật thuần thoại nhân vật":"Tắt thuần thoại để có thể dùng lời kể hoặc cảnh không lời");
+ put("story",item.story);put("topic",item.topic);put("feedback","");
+ el("notes").replaceChildren();el("common").replaceChildren();
+ blocks.forEach((b,i)=>{const h=b.startsWith("## ");let n=document.createElement(h?"h3":"p");n.textContent=h?b.slice(3):b;el(i>=blocks.length-2?"common":"notes").append(n)});
+ if(url)URL.revokeObjectURL(url);
+ url=URL.createObjectURL(new Blob([item.text+"\n"],{type:"text/markdown;charset=utf-8"}));
+ el("download").href=url;el("download").download=item.name+".md";
+ el("mobile").value=item.slug;
+ for(const b of nav.children)b.setAttribute("aria-pressed",String(b.dataset.slug===item.slug));
+}
+function filter(){
+ const term=norm(el("search").value.trim());
+ const list=films.filter(f=>norm(f.name+" "+f.story+" "+f.text.split("\n\n")[1]).includes(term));
+ put("counter",list.length+" / "+films.length+" skill");
+ nav.replaceChildren();el("mobile").replaceChildren();
+ document.querySelector("article").classList.toggle("hide",!list.length);
+ if(!list.length){put("counter","Không tìm thấy. Thử từ ngắn hơn.");return}
+ for(const f of list){const b=document.createElement("button"),i=document.createElement("i");i.textContent=f.name.slice(0,2);b.dataset.slug=f.slug;b.append(i,f.name.slice(5));b.onclick=()=>show(f);nav.append(b);el("mobile").add(new Option(f.name,f.slug))}
+ show(list.includes(active)?active:list[0])
+}
+async function copy(text){
+ try{await navigator.clipboard.writeText(text);put("feedback","Đã sao chép.")}
+ catch{const box=document.createElement("textarea");box.value=text;document.body.append(box);box.select();let ok=false;try{ok=document.execCommand("copy")}catch{}if(ok)box.remove();put("feedback",ok?"Đã sao chép.":"Chọn ô văn bản cuối trang và nhấn Ctrl+C.")}
+}
+el("copy").onclick=()=>copy(active.topic);el("copySkill").onclick=()=>copy(active.text);
+el("mobile").onchange=e=>show(films.find(f=>f.slug===e.target.value));
+el("search").oninput=filter;filter();
+</script></html>

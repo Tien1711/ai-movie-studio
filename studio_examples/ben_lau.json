@@ -1,0 +1,243 @@
+{
+  "title": "Bến Lau • Đừng gõ lại",
+  "topic": "Chuyện hư cấu ở một bến đò Đại Việt cuối thế kỷ XIII. Một người cha trở về sau vụ lật đò, nhưng ở bãi lau vẫn có người gõ tín hiệu riêng của hai cha con.",
+  "arc": {
+    "hook": "Ba tiếng gõ từ bãi lau. Mai vừa giơ tay đáp thì bàn tay ướt sũng của cha chặn lại.",
+    "question": "Cha đã về rồi. Ai ngoài kia biết tiếng gõ của hai cha con, và vì sao cha sợ người ấy còn sống?",
+    "stakes": "Nước đang ngập bãi. Nếu không đáp, người mắc kẹt có thể mất cơ hội cuối. Nếu đáp, ông Lâm phải để con nhìn thấy việc mình đã làm.",
+    "plant": "Tay phải cha níu cổ tay Mai. Trong tay trái ông có một mẩu vải vàng rách.",
+    "reversal": "An biết tín hiệu vì chính cha đã dạy cậu. Khi đò lật, ông đã gỡ tay An khỏi người mình.",
+    "choice": "Ông có thể đứng yên trên bến an toàn, để Mai đi một mình, hoặc tự mình quay lại đối diện với người ông từng bỏ rơi.",
+    "payoff": "Ba tiếng gõ trở lại trong lòng bàn tay. Lần này, cha không gỡ tay An ra."
+  },
+  "characters": [
+    {
+      "name": "Mai",
+      "description": "Cô gái Việt 19 tuổi, mặt trái xoan, tóc đen búi thấp, áo giao lĩnh nâu nhạt, thắt lưng chàm. Nói ngắn, hơi thở gấp khi lo."
+    },
+    {
+      "name": "Ông Lâm",
+      "description": "Người cha, đàn ông Việt 49 tuổi, gương mặt sạm dài, râu cằm muối tiêu, áo nâu sẫm ướt sũng, khăn vải chàm, giọng trầm khàn."
+    },
+    {
+      "name": "An",
+      "description": "Chàng trai Việt 21 tuổi, gầy, tóc búi xổ, áo màu đất son ướt, tay áo phải màu vàng nghệ rách nham nhở ở cổ tay. Giọng trẻ, hụt hơi."
+    }
+  ],
+  "scenes": [
+    {
+      "index": 1,
+      "title": "Bàn tay ướt",
+      "characters": [
+        "Mai",
+        "Ông Lâm"
+      ],
+      "dialogue": "Ông Lâm [on_screen]: Đừng gõ lại.",
+      "change": "Cha chặn đúng tín hiệu mà ông từng dặn Mai phải đáp.",
+      "staging": "Mở sát tay Mai trên cọc đò. Trong hai giây, tay phải ướt sũng chặn cổ tay cô. Lia lên miệng cha khi ông thì thầm. Cắt khi Mai quay phắt lại.",
+      "sound": "Ba tiếng cộc khô từ bên phải, ngừng bặt ngay khi tay chạm tay. Không nhạc.",
+      "prompt": "Mai raises her hand over a wooden mooring post. Ông Lâm reaches in from the left, dripping wet, stopping her wrist. He whispers; Mai turns.",
+      "setting": "Bến đò ven sông Đại Việt cuối thế kỷ XIII, sương sớm xanh xám, ánh bình minh nhạt bên phải",
+      "new_segment": false,
+      "transition_out": "cut",
+      "voiceover": "",
+      "exit_state": "Cha chặn đúng tín hiệu mà ông từng dặn Mai phải đáp."
+    },
+    {
+      "index": 2,
+      "title": "Người lẽ ra ở ngoài kia",
+      "characters": [
+        "Mai",
+        "Ông Lâm"
+      ],
+      "dialogue": "Mai [on_screen]: Cha? Thế ai biết tiếng gõ nhà mình?",
+      "change": "Người Mai chờ đã ở trên bến. Tín hiệu vẫn vang lên.",
+      "staging": "Qua vai áo ướt của cha, giữ mặt Mai. Cô vừa mừng đã nhìn qua vai ông, về phía phải khung hình. Không cắt ra toàn cảnh.",
+      "sound": "Xa hơn, lặp lại đúng ba tiếng gõ; chừa khoảng trống giữa hai vế thoại.",
+      "prompt": "Over the wet shoulder of Ông Lâm, Mai recognizes her father, then searches the reeds to screen right.",
+      "setting": "Bến đò ven sông Đại Việt cuối thế kỷ XIII, sương sớm xanh xám, ánh bình minh nhạt bên phải",
+      "new_segment": false,
+      "transition_out": "cut",
+      "voiceover": "",
+      "exit_state": "Người Mai chờ đã ở trên bến. Tín hiệu vẫn vang lên."
+    },
+    {
+      "index": 3,
+      "title": "Cái tên",
+      "characters": [
+        "Ông Lâm",
+        "Mai"
+      ],
+      "dialogue": "Ông Lâm [on_screen]: An. Lúc đò lật, cha dạy nó gõ.",
+      "change": "Ông Lâm biết chính xác ai đang đợi.",
+      "staging": "Máy hạ theo mắt Mai. Cha thả cổ tay con, tay trái vẫn nắm chặt. Một góc vải vàng thò ra.",
+      "sound": "Nước nhỏ đều từ gấu áo cha xuống ván bến.",
+      "prompt": "Ông Lâm lets go of Mai. A torn saffron-yellow scrap protrudes from his clenched left fist. He avoids eye contact.",
+      "setting": "Bến đò ven sông Đại Việt cuối thế kỷ XIII, sương sớm xanh xám, ánh bình minh nhạt bên phải",
+      "new_segment": false,
+      "transition_out": "cut",
+      "voiceover": "",
+      "exit_state": "Ông Lâm biết chính xác ai đang đợi."
+    },
+    {
+      "index": 4,
+      "title": "Mảnh tay áo",
+      "characters": [
+        "Mai",
+        "Ông Lâm"
+      ],
+      "dialogue": "Mai [on_screen]: Sao cha lại cầm tay áo anh ấy?",
+      "change": "Mảnh vải cho thấy cha đã ở rất gần An.",
+      "staging": "Cận bàn tay trái tự hé. Mai chạm mép vải tưa, ngẩng lên. Giữ nét trên mắt cô khi hỏi xong.",
+      "sound": "Tiếng vải ướt tách khỏi lòng bàn tay.",
+      "prompt": "Ông Lâm slowly opens his left hand. Mai touches the ragged cuff in his palm, then looks up at him.",
+      "setting": "Bến đò ven sông Đại Việt cuối thế kỷ XIII, sương sớm xanh xám, ánh bình minh nhạt bên phải",
+      "new_segment": false,
+      "transition_out": "cut",
+      "voiceover": "",
+      "exit_state": "Mảnh vải cho thấy cha đã ở rất gần An."
+    },
+    {
+      "index": 5,
+      "title": "Nước dâng",
+      "characters": [
+        "An"
+      ],
+      "dialogue": "",
+      "change": "An không còn đứng vững trên bãi.",
+      "staging": "Lần đầu cắt sang bãi lau. An nhìn trái, nước dâng đến vai, tay phải áo vàng bị xé. Cậu cố gõ khúc gỗ vào cọc rồi trượt chân khỏi mô đất.",
+      "sound": "Hai tiếng gõ. Tiếng thứ ba bị nước nuốt mất.",
+      "prompt": "An clings to a post among reeds, facing screen left, torn yellow right cuff visible. He taps the post with driftwood, then slips lower in the water.",
+      "setting": "Bãi lau ven sông Đại Việt cuối thế kỷ XIII, sương sớm xanh xám, ánh bình minh nhạt bên phải",
+      "new_segment": true,
+      "transition_out": "cut",
+      "voiceover": "",
+      "exit_state": "An không còn đứng vững trên bãi."
+    },
+    {
+      "index": 6,
+      "title": "Lời thú nhận",
+      "characters": [
+        "Ông Lâm"
+      ],
+      "dialogue": "Ông Lâm [on_screen]: Cha gỡ tay nó ra. Cha sợ chết.",
+      "change": "Ông đã chủ động buông An để tự cứu mình.",
+      "staging": "Cận ngang mắt. Giữ yên suốt câu. Cha nhìn bàn tay mình thay vì nhìn con. Sau chữ cuối, đợi một giây trong im lặng.",
+      "sound": "Bỏ nhạc và tiếng gõ. Chỉ còn hơi thở đứt quãng.",
+      "prompt": "Ông Lâm stares down at the torn scrap in his left palm. His eyes stay lowered as he confesses in a low voice. No tears, no flashback.",
+      "setting": "Bến đò ven sông Đại Việt cuối thế kỷ XIII, sương sớm xanh xám, ánh bình minh nhạt bên phải",
+      "new_segment": true,
+      "transition_out": "cut",
+      "voiceover": "",
+      "exit_state": "Ông đã chủ động buông An để tự cứu mình."
+    },
+    {
+      "index": 7,
+      "title": "Một mình",
+      "characters": [
+        "Mai",
+        "Ông Lâm"
+      ],
+      "dialogue": "Mai [on_screen]: Cha ở đây. Con đi.",
+      "change": "Mai quyết định tự đi tìm An.",
+      "staging": "Mai đặt tay lên vai cha như sắp ôm. Cô lách qua ông, bước xuống chiếc đò nhỏ còn buộc ở bến. Máy theo đúng một bước.",
+      "sound": "Ván đò cựa vào cọc, dây neo căng.",
+      "prompt": "Mai touches the shoulder of Ông Lâm, slips past him and steps into the small spare skiff moored at the jetty, pointing screen right.",
+      "setting": "Bến đò ven sông Đại Việt cuối thế kỷ XIII, sương sớm xanh xám, ánh bình minh nhạt bên phải",
+      "new_segment": false,
+      "transition_out": "cut",
+      "voiceover": "",
+      "exit_state": "Mai quyết định tự đi tìm An."
+    },
+    {
+      "index": 8,
+      "title": "Dây neo",
+      "characters": [
+        "Ông Lâm",
+        "Mai"
+      ],
+      "dialogue": "Ông Lâm [on_screen]: Cha chỉ còn mỗi con thôi.",
+      "change": "Cha vẫn cố giữ đò lại.",
+      "staging": "Cận tay phải cha giữ đầu dây neo đã tháo khỏi cọc. Chuyển nét sang Mai ở mũi đò. Giữ nguyên trục, bến bên trái và bãi bên phải.",
+      "sound": "Sợi dây rít trên cọc. Một tiếng gõ đơn độc vọng về.",
+      "prompt": "Ông Lâm holds the mooring line with his right hand, the yellow scrap still in his left. Mai waits in the boat to his right.",
+      "setting": "Bến đò ven sông Đại Việt cuối thế kỷ XIII, sương sớm xanh xám, ánh bình minh nhạt bên phải",
+      "new_segment": false,
+      "transition_out": "cut",
+      "voiceover": "",
+      "exit_state": "Cha vẫn cố giữ đò lại."
+    },
+    {
+      "index": 9,
+      "title": "Không có lời an ủi",
+      "characters": [
+        "Mai",
+        "Ông Lâm"
+      ],
+      "dialogue": "Mai [on_screen]: Mẹ anh An cũng chỉ có mỗi anh ấy.",
+      "change": "Mai buộc cha nhìn thấy một người mẹ đang đợi.",
+      "staging": "Máy ngang tầm Mai. Cô không trách móc, chỉ nhìn bàn tay cha đang giữ dây. Cắt đúng lúc dây chùng xuống.",
+      "sound": "Lặng sau câu nói, rồi tiếng dây rơi nhẹ xuống sàn đò.",
+      "prompt": "Mai looks at the hand of Ông Lâm holding the line. His grip eases. The loose end drops into the skiff.",
+      "setting": "Bến đò ven sông Đại Việt cuối thế kỷ XIII, sương sớm xanh xám, ánh bình minh nhạt bên phải",
+      "new_segment": false,
+      "transition_out": "cut",
+      "voiceover": "",
+      "exit_state": "Mai buộc cha nhìn thấy một người mẹ đang đợi."
+    },
+    {
+      "index": 10,
+      "title": "Lời đáp",
+      "characters": [
+        "Ông Lâm",
+        "Mai"
+      ],
+      "dialogue": "",
+      "change": "Chính người đã cấm đáp tín hiệu nay ra hiệu mình đang tới.",
+      "staging": "Cha bước xuống đò, tự gõ ba tiếng lên mạn bằng tay phải. Mai đẩy đò rời bến sang phải. Cắt theo chuyển động khi lau quét kín ống kính.",
+      "sound": "Ba tiếng cộc gần, rõ, cùng nhịp cảnh một. Mái chèo vào nước sau tiếng cuối.",
+      "prompt": "Ông Lâm steps into the skiff, knocks three times on the gunwale and crouches at the bow. Mai pushes off towards screen right. Reeds sweep across the lens.",
+      "setting": "Bến đò ven sông Đại Việt cuối thế kỷ XIII, sương sớm xanh xám, ánh bình minh nhạt bên phải",
+      "new_segment": false,
+      "transition_out": "cut",
+      "voiceover": "",
+      "exit_state": "Chính người đã cấm đáp tín hiệu nay ra hiệu mình đang tới."
+    },
+    {
+      "index": 11,
+      "title": "Bàn tay khựng lại",
+      "characters": [
+        "Ông Lâm",
+        "An"
+      ],
+      "dialogue": "An [on_screen]: Chú đừng gỡ tay cháu nữa.",
+      "change": "An sợ bàn tay đang đưa ra cứu mình.",
+      "staging": "Lau mở ra. Mạn đò bên trái, An bên phải. An rụt tay khi nhận ra cha. Ông đợi, rồi tự nắm lấy cổ tay phải của An bằng cả hai tay. Cắt theo đà kéo.",
+      "sound": "Giọng An rất nhỏ. Mảnh vải vàng rơi vào lòng đò, tiếng gỗ kêu dưới sức nặng.",
+      "prompt": "At the reed bed, Ông Lâm leans over the gunwale. An recoils, then speaks. The scrap falls inside the boat. Ông Lâm clasps the torn right cuff with both hands and pulls.",
+      "setting": "Bãi lau ven sông Đại Việt cuối thế kỷ XIII, sương sớm xanh xám, ánh bình minh nhạt bên phải",
+      "new_segment": true,
+      "transition_out": "cut",
+      "voiceover": "",
+      "exit_state": "An sợ bàn tay đang đưa ra cứu mình."
+    },
+    {
+      "index": 12,
+      "title": "Ba tiếng trong lòng tay",
+      "characters": [
+        "Ông Lâm",
+        "An"
+      ],
+      "dialogue": "",
+      "change": "An đã ở trong đò. Cậu chủ động đáp lại bàn tay người từng bỏ mình.",
+      "staging": "Nối động tác kéo. An nằm thở trên ván đò. Lặp lại góc máy cận bàn tay của cảnh mở, tay phải cha vẫn giữ tay An. Ngón trỏ An gõ ba nhịp vào lòng tay cha. Cắt đen ngay tiếng thứ ba.",
+      "sound": "Ba nhịp rất khẽ trên da, tiếng thở còn run. Không nhạc kết, không lời bình.",
+      "prompt": "An is now safely inside the skiff, breathing hard. Close on his right hand cradled in the open palm of Ông Lâm. An taps the palm three times with one finger. Cut to black.",
+      "setting": "Bãi lau ven sông Đại Việt cuối thế kỷ XIII, sương sớm xanh xám, ánh bình minh nhạt bên phải",
+      "new_segment": false,
+      "transition_out": "cut",
+      "voiceover": "",
+      "exit_state": "An đã ở trong đò. Cậu chủ động đáp lại bàn tay người từng bỏ mình."
+    }
+  ]
+}

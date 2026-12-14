@@ -2029,6 +2029,8 @@
       <div class="ms-view-tabs"><button type="button" data-ms-view="create">Tạo video &amp; ảnh</button><button type="button" data-ms-view="assistant">Trợ lý kịch bản</button><button type="button" data-ms-view="films" aria-pressed="true">Phim &amp; câu chuyện</button><button type="button" data-ms-view="skill" aria-pressed="false">Xưởng Skill · video dài</button></div>
       <form id="msAssistant" class="card studio-form" hidden>
         <h3>Trợ lý kịch bản</h3>
+        <label class="studio-field">Mạch truyện<select name="story_mode"><option value="short">Phim ngắn · Mở bằng biến cố, đảo chiều, cao trào và kết</option><option value="classic">Theo khối cảnh</option></select></label>
+        <button type="button" class="btn" id="msStoryExample">Mở bản nháp mẫu “Đừng gõ lại” · 72 giây</button>
         <label class="studio-field">Ý tưởng phim<textarea name="topic" rows="4" required maxlength="1500" placeholder="Nhân vật, bối cảnh và câu chuyện bạn muốn kể"></textarea></label>
         <div class="studio-fields">
           <label class="studio-field">Số cảnh<input name="count" type="number" min="1" max="12" value="5" required></label>
@@ -3472,9 +3474,10 @@
 </div>
 
 <!-- ═══════════════════════════════════════════════════════ SCRIPT ═══════ -->
-<script src="static/js/app.js?v=muse_profile_versions" defer></script>
+<script src="static/js/app.js?v=muse_profile_1535_delivery" defer></script>
 <script src="static/js/muse-studio.js?v=20261126_perf" defer></script>
-<script src="static/js/studio-editor.js?v=20261201_cinema_pacing" defer></script>
+<script src="static/js/studio-director.js?v=20261214_1" defer></script>
+<script src="static/js/studio-editor.js?v=20261214_director_1" defer></script>
 <script src="static/js/ui.js?v=20261126_perf" defer></script>
 
 <!-- Floating Multi-Shot Batch Action Bar -->

@@ -19,7 +19,12 @@ import batch_engine as media
 import batch_video_engine as batch
 import composer
 import story_engine
+import short_drama
+import studio_director
 import studio_workflow as wf
+import studio_artwork
+import studio_production
+import studio_review
 from consistency import resolve_scene_cast
 from studio_styles import GROUPS
 from muse_voice import MuseNarratorProfile, MuseVoiceProfile, narrator_text, scene_voice_prompt
@@ -72,6 +77,9 @@ class Command(BaseModel):
     accept_qc: bool = False
     characters: list[str] = Field(default_factory=list, max_length=30)
     dialogue: str = Field(default="", max_length=3000)
+    staging: str = Field(default="", max_length=300)
+    change: str = Field(default="", max_length=300)
+    sound: str = Field(default="", max_length=300)
     setting: str = Field(default="", max_length=500)
     new_segment: bool = False
     transition_out: Literal["dissolve", "cut", "match cut"] = "dissolve"
@@ -352,8 +360,17 @@ async def extract_refs(pid: str):
     return existing
 
 
+@router.get("/api/muse-studio/director")
+def director_catalog():
+    return studio_director.public_catalog()
+
+
 class Workshop(BaseModel):
+    auto_direct: bool = False
+    recipe: str = Field("", max_length=64)
+    production_budget: int = Field(0, ge=0, le=600)
     topic: str = Field(min_length=1, max_length=1500)
+    story_mode: Literal["auto", "short", "classic"] = "auto"
     minutes: int = Field(default=8, ge=1, le=20)
     seconds: Literal[6, 8, 10, 12] = 8
     skill_id: str = Field(default="", pattern=r"^(?:[a-f0-9]{32})?$")
@@ -373,6 +390,27 @@ class AssistantBrief(Workshop):
     count: int = Field(default=5, ge=1, le=12)
 
 
+@router.post("/api/muse-studio/examples/ben-lau")
+def ben_lau_example():
+    """Open a fresh editable script. Do not submit any provider jobs."""
+    raw = json.loads((Path(__file__).parent / "studio_examples" / "ben_lau.json").read_text("utf8"))
+    indexes = list(range(1, len(raw["scenes"])+1))
+    characters, rows = wf.validate_workshop_script(raw, indexes, True)
+    spec = dict(topic=raw["topic"], story_mode="short", dialogue_only=True,
+                arc=short_drama.validate_outline(raw["arc"]))
+    draft = dict(workshop=spec, scenes=[dict(index=i, duration=6) for i in indexes],
+                 voice="vi-VN-HoaiMyNeural", clip_audio_mode="native", guided=True,
+                 render_mode="ai_video", studio_source="muse_studio", include_subtitles=False,
+                 reference_mode="chain", clip_parallel_mode="sequential")
+    short_drama.check_changes(draft, rows, True)
+    schedule = {b["index"]: b for b in short_drama.schedule(draft["scenes"])}
+    wf.apply_written_beats(draft, characters, rows, True, True, schedule, 6)
+    script = dict(title=raw["title"], scenes=draft.pop("scenes"))
+    v = batch.BATCH_MANAGER.add_batch([raw["topic"]], scenes_count=len(indexes), aspect_ratio="16:9",
+                                      visual_style="cinematic", scripts=[script], extra=draft, auto_run=False)[0]
+    return {"id": v["id"], "scenes": len(indexes)}
+
+
 def create_workshop(req, cast, count=None):
     if req.style not in batch.BATCH_VISUAL_STYLES or not req.topic.strip():
         raise HTTPException(422, "Chủ đề hoặc phong cách chưa hợp lệ.")
@@ -386,6 +424,23 @@ def create_workshop(req, cast, count=None):
     if len(cast) > 6:
         raise HTTPException(422, "Chọn tối đa sáu nhân vật khoá cứng.")
     n = count if count is not None else math.ceil(req.minutes * 60 / req.seconds)
+    if req.recipe:
+        item = studio_director.recipes().get(req.recipe)
+        if not item or req.skill_id or not req.auto_direct:
+            raise HTTPException(422, "Chọn một skill hợp lệ.")
+        spec.update(name=item["name"], text=item["text"], recipe=req.recipe)
+    if req.auto_direct:
+        spec["auto_direct"] = True
+        spec["text"] = (spec.get("text", "") + "\n" +
+                        studio_director.direction(req.ratio, req.dialogue_only)).strip()
+    if req.production_budget:
+        if count is not None or not req.auto_direct or req.production_budget < 2 * n:
+            raise HTTPException(422, "Cần bật đạo diễn tự động và đủ lượt tạo ảnh, clip.")
+        if batch.active_muse_provider() != "browser":
+            raise HTTPException(409, "Dựng tự động cần Muse Browser để kiểm tra hình ảnh.")
+    if req.story_mode == "short" or (req.story_mode == "auto" and (req.auto_direct or not req.skill_id)
+                                    and (count is not None or req.minutes <= 3)):
+        spec["story_mode"] = "short"
     scenes = [
         {"index": i, "duration": req.seconds, "prompt": "", "voiceover": ""}
         for i in range(1, n + 1)
@@ -413,6 +468,10 @@ def create_workshop(req, cast, count=None):
                 "reference_mode": "chain",
             }
         )
+    if req.auto_direct:
+        extra.update(clip_parallel_mode="sequential", reference_mode="chain",
+                     clip_audio_mode="native" if req.dialogue_only else "narrated",
+                     include_subtitles=not req.dialogue_only)
     items = batch.BATCH_MANAGER.add_batch(
         [req.topic.strip()[:160]],
         scenes_count=n,
@@ -424,6 +483,16 @@ def create_workshop(req, cast, count=None):
         extra=extra,
     )
     vid = items[0]["id"]
+    if req.production_budget:
+        speech = req.dialogue_only and studio_review.asr_available()
+        try:
+            studio_production.enqueue(wf, vid, ProductionRequest(
+                version=items[0]["updated_at"], mode="produce", budget=req.production_budget,
+                workers=1, speech_check=speech, motion_check=True, subtitles=not req.dialogue_only,
+                cover=True))
+        except ValueError as exc:
+            return {"id": vid, "scenes": n, "queued": False, "warning": str(exc)}
+        return {"id": vid, "scenes": n, "queued": True, "speech_check": speech}
     wf.command(vid, Command(action="write", version=items[0]["updated_at"]))
     return {"id": vid, "scenes": n}
 
@@ -593,6 +662,89 @@ def fit_durations(vid: str, req: BridgeRequest):
         return wf.fit_scene_durations(vid, req.version)
     except ValueError as e:
         raise HTTPException(409, str(e)) from e
+
+
+class ProductionRequest(BaseModel):
+    version: float
+    mode: Literal["audit", "produce"] = "audit"
+    budget: int = Field(0, ge=0, le=600)
+    workers: int = Field(3, ge=1, le=12)
+    retries: int = Field(0, ge=0, le=2)
+    speech_check: bool = False
+    motion_check: bool = False
+    subtitles: bool = True
+    source_episode: str = Field("", max_length=100)
+    notes: str = Field("", max_length=1200)
+    cover: bool = True
+    acknowledge_pending: bool = False
+
+
+@router.get("/api/muse-studio/{vid}/production")
+def production_info(vid: str):
+    v = batch.BATCH_MANAGER.get_video(vid)
+    if not v or not v.get("guided"):
+        raise HTTPException(404, "Không tìm thấy tập phim.")
+    sources = []
+    for other in batch.BATCH_MANAGER._read_queue():
+        if other["id"] != vid and other.get("cast") and any(
+            v.get(k) and v[k] == other.get(k) for k in ("story_project_id", "project_id", "series_title")
+        ):
+            sources.append(dict(id=other["id"], title=other["title"]))
+    return dict(speech=studio_review.asr_available(), sources=sources, pending=list(v.get("production_pending") or {}),
+                report=v.get("production_report"), notes=v.get("continuity_notes", ""))
+
+
+@router.post("/api/muse-studio/{vid}/production")
+def queue_production(vid: str, req: ProductionRequest):
+    try:
+        studio_production.enqueue(wf, vid, req)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return {"ok": True}
+
+
+class CoverRequest(BaseModel):
+    version: float
+    selected: int | None = Field(None, ge=1, le=3)
+    generation: str = Field("", max_length=32)
+
+
+@router.post("/api/muse-studio/{vid}/covers")
+def make_covers(vid: str, req: CoverRequest):
+    try:
+        with _storage_lock:
+            video = batch.BATCH_MANAGER.get_video(vid)
+            if (not video or video.get("operation") or not video.get("final_video_url")
+                    or video["updated_at"] != req.version):
+                raise ValueError("Cần tải lại bản phim đã hoàn tất.")
+            d = wf.directory(vid)
+            stamp = d / "covers.json"
+            if req.selected is None:
+                stamp.unlink(missing_ok=True)
+                choices = studio_artwork.variants(video, d)
+                generation = uuid.uuid4().hex
+                write_json(stamp, {"generation": generation, "version": req.version})
+                return {"choices": choices, "generation": generation}
+            with batch._QUEUE_LOCK:
+                fresh = batch.BATCH_MANAGER.get_video(vid)
+                if (not fresh or fresh["updated_at"] != req.version or not stamp.exists()
+                        or json.loads(stamp.read_text("utf8")) != {"generation": req.generation, "version": req.version}):
+                    raise ValueError("Phương án đã thay đổi. Hãy tạo lại ảnh.")
+                studio_artwork.select(d, req.selected)
+                batch.BATCH_MANAGER.update_video(vid, {"selected_cover": req.selected})
+            return {"ok": True}
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@router.get("/api/muse-studio/{vid}/covers/{index}")
+def cover_preview(vid: str, index: int):
+    if index not in (1, 2, 3) or not batch.BATCH_MANAGER.get_video(vid):
+        raise HTTPException(404, "Không tìm thấy ảnh.")
+    file = wf.directory(vid) / f"cover-{index}.jpg"
+    if not file.is_file():
+        raise HTTPException(404, "Chưa có phương án.")
+    return FileResponse(file, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
 @router.get("/api/muse-studio/{vid}/thumbnail")

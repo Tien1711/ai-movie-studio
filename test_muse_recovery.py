@@ -116,3 +116,50 @@ def test_image_resume_never_posts_again(monkeypatch, tmp_path):
             "scene", media.muse_connection("browser")[1], "fixture", str(tmp_path / "x"), resume_browser_task=task,
         ))
     assert calls == ["GET"]
+
+
+def test_browser_pool_grows_mid_batch_without_exceeding_user_limit(isolated, monkeypatch):
+    async def run():
+        started = []
+        release = asyncio.Event()
+        sem = asyncio.Semaphore(1)
+
+        async def job(idx):
+            async with sem:
+                started.append(idx)
+                if len(started) == 3:
+                    release.set()
+                await release.wait()
+                return idx
+
+        async def capacity(limit):
+            assert limit == 3 and started == [0]
+            return 5  # The user requested a smaller cap.
+
+        monkeypatch.setattr(wf, "image_workers", capacity)
+        results = await asyncio.wait_for(wf._gather_browser_jobs(
+            (job(n) for n in range(6)), sem, 1, 3, poll_seconds=0.02), 2)
+        assert results == list(range(6))
+        for _ in range(3):
+            await asyncio.wait_for(sem.acquire(), 0.5)
+        assert sem.locked()
+
+    asyncio.run(run())
+
+
+def test_broken_chain_marks_waiting_scenes_and_finishes_other_segments(isolated, monkeypatch):
+    vid = "bv_12345678"
+    wf.directory(vid).mkdir()
+    video = {"id": vid, "chain_fallback_mode": "stop", "scenes": [{"index": i} for i in (1, 2, 3)]}
+    called, done = [], {}
+
+    async def render(video, scene, *_):
+        called.append(scene["index"])
+        if scene["index"] == 1:
+            raise ValueError("missing frame")
+
+    monkeypatch.setattr(wf, "produce", render)
+    errors = asyncio.run(wf.produce_clip_segments(
+        video, [[1, 2], [3]], 2, None, on_done=lambda i, error: done.update({i: error})))
+    assert called == [1, 3] and len(errors) == 2
+    assert "chờ dựng lại cảnh 1" in done[2] and done[3] is None

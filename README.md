@@ -98,6 +98,42 @@ Mở [Studio trên máy này](http://127.0.0.1:8000). Điền `MUSE2API_KEY` do 
 
 ### 5. Kết nối qua Chrome hoặc Edge
 
+#### Viết và đạo diễn phim ngắn
+
+Mở **Trợ lý kịch bản** và chọn **Mở bản nháp mẫu “Đừng gõ lại”** để đọc thử 12 cảnh của Bến Lau. Mỗi lần bấm tạo một bản riêng, chưa gửi yêu cầu viết, vẽ hay dựng. Các nhân vật và tình huống trong mẫu này là hư cấu.
+
+Ở chế độ **Phim ngắn**, Studio yêu cầu Muse lập dàn ý chung trước khi viết nhóm cảnh đầu tiên. Dàn ý gồm biến cố trong hai giây đầu, câu hỏi chính, điều có thể mất, chi tiết gieo trước, bước ngoặt, lựa chọn và hình ảnh kết. Mỗi nhóm cảnh nhận lại dàn ý, những diễn biến đã viết và số từ tối đa theo thời lượng. Bản thảo thiếu chỉ đạo cảnh, trùng diễn biến hoặc quá dài được yêu cầu sửa một lần. Khi viết tiếp sau gián đoạn, Studio dùng lại dàn ý đã lưu.
+
+Trợ lý mặc định dùng chế độ này. Biểu mẫu viết theo chủ đề tự chọn cho phim từ 1 đến 3 phút khi không nạp skill. Chọn **Theo khối cảnh** để giữ bố cục cũ. Chỉnh diễn biến, dàn cảnh, điểm cắt và âm thanh trong **Sửa cảnh**. Trước khi dựng, thử đọc liền các cảnh và kiểm tra xem mỗi hành động có dẫn đến lựa chọn tiếp theo không. Công cụ kiểm tra được cấu trúc, còn mức độ cuốn hút cần được đánh giá qua người xem.
+
+#### Sản xuất và kiểm tra từng tập trong Studio
+
+Trong dự án có kịch bản theo cảnh, chọn **Kiểm tra clip** để đo kỹ thuật trên máy. Có thể bật gửi ảnh mẫu sang Muse để đánh giá hình ảnh. Chế độ kiểm tra giữ nguyên phim, cờ duyệt và trạng thái trước đó. Đọc kết quả từng cảnh trong báo cáo, kể cả khi phim đã xuất.
+
+**Sản xuất** yêu cầu Muse Browser. Trước khi tạo tư liệu, có thể nhập hồ sơ nhân vật và giọng của một tập cùng loạt, rồi ghi các chi tiết cần nối tiếp. Studio lưu từng bước và kiểm tra ảnh, clip cùng tệp xuất. Khi có lỗi, hãy xem báo cáo trước khi tiếp tục. Các đoạn dựng song song có thể thiếu khung cuối của cảnh liền trước. Chọn tuần tự nếu hai cảnh phụ thuộc trực tiếp vào nhau.
+
+- Hạn mức của một lần chạy tính theo lượt tạo chân dung, ảnh cảnh và clip. Lệnh viết, chấm hình, số lần thử nội bộ của nhà cung cấp và phí dịch vụ được tính riêng.
+- Khi có mã tác vụ và đầu vào còn khớp, tiếp tục sẽ hỏi lại kết quả cũ. Chọn gửi mới khi đã kiểm tra cuộc trò chuyện để tránh tốn thêm lượt. Lượt chưa xác nhận hoặc bị mất mã cần đối chiếu thủ công.
+- Sáu khung hình mẫu giúp phát hiện sai trang phục, bố cục và nhân vật. Để duyệt diễn xuất, âm sắc hay khớp môi, cần xem và nghe bản phim.
+- Để so lời Việt với kịch bản ở chế độ tiếng gốc, cài `python -m pip install -r requirements-speech.txt` và đặt `STUDIO_WHISPER_PATH` tới thư mục mô hình Whisper đa ngôn ngữ dạng CTranslate2 đã tải sẵn. Studio chạy trên CPU. Chênh lệch bản chép cần nghe lại, không tự đặt thêm clip vì sai chữ.
+- Ảnh bìa gồm ba phương án từ khung hình phim. Điểm xếp hạng dựa trên sáng tối và chi tiết. Khi chọn một phương án thủ công, ảnh đó sẽ thay ảnh bìa hiện tại.
+
+#### Kiểm tra trước khi phát hành
+
+Chạy `python scripts/check_muse_ready.py --port 8001 --expected 5 --production` trên bản thử sau khi chạy thật qua từng profile. Dùng cổng tương ứng với bản đang kiểm tra. Lệnh chỉ đọc trạng thái, không gửi yêu cầu dựng.
+
+Kiểm tra này yêu cầu mã Studio và gateway khớp tệp trên đĩa, đúng phiên bản tiện ích, không còn việc đang chạy hoặc xếp hàng, mỗi profile đã trả video và cả nhóm có ít nhất một phản hồi phân tích ảnh trong giờ vừa qua. Dữ liệu được ghi từ khi khởi động gateway. Trạng thái thành công ở đây xác nhận đường truyền trả kết quả, còn việc đọc được MP4, nội dung phản hồi và chất lượng phim do Studio kiểm tra riêng. Không phát hành nếu các bước đó chưa đạt.
+
+#### Vận hành Muse Browser 1.5.32 trên Windows
+
+- Mở `start_studio_production.bat` từ thư mục nguồn. Studio dùng cổng 8001 và mặc định đọc bản triển khai tại `E:\AI-Movie-Studio-Production`. Có thể đặt biến môi trường Windows `STUDIO_RELEASE_DIR` trước khi chạy. Dùng cùng phiên bản mã trong hai thư mục. Studio 8000 dùng hàng đợi riêng.
+- Bộ giám sát production kiểm tra cổng của Studio và gateway mỗi 5 giây. Sau 3 lần liên tiếp bị từ chối kết nối, chương trình mở lại dịch vụ tương ứng. Khoảng cách giữa các lần thử tăng từ 30 giây đến 10 phút. Cổng đang có tiến trình lắng nghe, lỗi HTTP hoặc phản hồi chậm sẽ không kích hoạt thêm bản sao. Nhật ký khởi động lại nằm trong `workspace/_settings/gateway-recovery.log` và `studio-recovery.log` ở thư mục triển khai.
+- Khi bảo trì, tạo tệp trống `workspace/_settings/muse-watch.pause` trong thư mục triển khai rồi chờ ít nhất một chu kỳ kiểm tra trước khi đóng dịch vụ. Xóa tệp để tiếp tục. Cơ chế này hoạt động khi tiến trình giám sát còn mở. Chương trình không tự đăng nhập Muse hoặc đăng ký chạy cùng Windows.
+- Trong chế độ song song, Studio kiểm tra lại số profile mỗi 8 giây nếu còn khả năng tăng số cảnh độc lập. Các cảnh trong cùng đoạn nối khung hình vẫn giữ thứ tự. Xem số lượt tạo ảnh và video thành công, thất bại và thời gian trung bình trong phần profile Chrome. Số liệu dựa trên tối đa 2.000 tác vụ gần nhất trong 24 giờ và không tính các yêu cầu chat.
+- Đặt `MUSE_BROWSER_MEDIA_DIR` trong `.env` nếu cần chuyển tệp tạm sang ổ khác. Khi đổi thư mục, chờ hàng đợi rảnh và sao chép tệp cần giữ trước khi nạp lại gateway. Bộ đệm giữ media tối đa 24 giờ, có thể dọn sớm khi vượt 4 GiB. Các tệp đã tải trọn vẹn trong phiên được ưu tiên dọn trước. Thư mục dự án lưu riêng các cảnh đã nhập thành công.
+- Nếu Studio hỏi lại một tác vụ có tệp tạm bị mất, gateway thử đọc lại đúng lượt trò chuyện một lần khi còn mã tác vụ, có đường dẫn cuộc trò chuyện và profile gốc đang rảnh. Thời hạn đọc lại là 3 phút. Nếu không thể lấy lại, gateway báo lỗi để người vận hành kiểm tra Muse. Bước này không gửi lại yêu cầu tạo phim.
+- Gateway lưu hai bản nhật ký tác vụ `browser-submissions.json` và `browser-submissions.json.bak`. Nếu bản chính không đọc được do JSON hỏng, gateway giữ tệp lỗi với hậu tố `.corrupt-…` và phục hồi từ bản sao. Khi cả hai hỏng, kiểm tra lịch sử Muse trước khi tạo lại vì gateway không còn đủ thông tin để nối lượt cũ. Không đưa thư mục `workspace` lên Git.
+
 Khi dùng Muse Browser với 5 profile, chạy `python scripts/check_muse_ready.py` sau khi mở Studio. Lệnh chỉ đọc trạng thái, không gửi yêu cầu dựng phim. Dùng `--port` và `--expected` nếu cổng hoặc số profile khác mặc định. Mã thoát 0 cho biết Studio đang dùng thời gian chờ kịch bản 360 giây, Pool đã bật và tất cả profile đều sẵn sàng với đúng phiên bản tiện ích trong dự án.
 
 Kiểm tra bản chạy production bằng `python scripts/check_muse_ready.py --port 8001 --wait 45`. Lệnh so sánh mã bản dựng của Studio và gateway đang chạy với các tệp trên đĩa. Nếu khác, chờ hết tác vụ rồi đóng đúng dịch vụ cũ và mở lại `start_studio_production.bat`. Trạng thái sẵn sàng chỉ xác nhận kết nối và phiên bản. Cần kiểm tra việc trả tệp bằng một tác vụ thực.
@@ -124,7 +160,13 @@ Trong **Cài đặt → Kết nối Muse → Cuộc trò chuyện Muse**, chọn
 
 Từ tiện ích **1.5.17**, Studio ghi nhận lượt chat trước khi tab gửi lệnh tạo media. Trong vòng 20 phút, gateway có thể tiếp tục tìm kết quả trên đúng profile sau khi tab tải lại hoặc gateway khởi động lại. Tác vụ clip trong MuseStudio có thể nối lại sau khi Studio khởi động lại nếu các cảnh đang xử lý đã lưu được mã tác vụ. Khi Muse yêu cầu đăng nhập hoặc xác nhận, mở đúng profile để hoàn tất.
 
-Từ **1.5.20**, tiện ích đã nạp từ thư mục `chrome-muse-profile` tự nhận bản mới trong cùng thư mục. Đặt số phiên bản mới trong `manifest.json` sau khi đã lưu các tệp mã của bản phát hành. Tiện ích đợi tab Muse ở nền, ô chat trống và profile rảnh trước khi tự nạp. Với các profile còn chạy bản cũ, nạp **1.5.20** một lần trong Chrome để bật tính năng này.
+Từ **1.5.37**, mỗi profile dùng một tab Muse cho Studio. Nút mở Muse, trình khởi động và bộ giám sát dùng lại tab đang mở hoặc đang tải. Tiện ích chỉ tự đóng bản trùng ở trang chủ chạy nền khi có thể kiểm tra an toàn. Các tab ghim, đang phát âm thanh, chứa bản nháp hoặc đang xử lý được giữ lại. Nếu kiểm tra `--production` báo thừa tab, hãy lưu nội dung đang soạn và đóng tab phụ khi đã dùng xong. Khi ô nhập chưa xuất hiện, Studio thử lại trên cùng tab và giãn thời gian giữa các lần tải lại.
+
+Từ **1.5.38**, nếu trang đã tải xong nhưng ô nhập vẫn mất sau 10 giây, tiện ích có thể đưa cửa sổ Muse đang chạy nền lên trước khoảng 0,45 giây để đánh thức trang, sau đó nhường lại tiêu điểm. Mỗi profile thử nhiều nhất một lần trong ba phút. Tiện ích bỏ qua bước này khi có lượt đang xử lý trên tab, bản nháp, tệp đính kèm, hộp thoại hoặc yêu cầu xác nhận.
+
+Từ **1.5.39**, dòng “Message” tạm thời khi Muse khởi động chưa đủ để nhận việc. Tiện ích kiểm tra ô nhập, các điều khiển và dấu hiệu đang tải trong tin nhắn cuối. Ô nhập phải ổn định ít nhất 2,5 giây. Khi ô nhập tạm đang trống ở nền, tiện ích có thể kích hoạt nó để Muse tải giao diện thật. Bước này không gửi tin nhắn.
+
+Từ **1.5.20**, tiện ích đã nạp từ thư mục `chrome-muse-profile` tự nhận bản mới trong cùng thư mục. Đặt số phiên bản mới trong `manifest.json` sau khi đã lưu các tệp mã của bản phát hành. Tiện ích đợi tab Muse ở nền và profile rảnh trước khi tự nạp. Với các profile còn chạy bản cũ, nạp **1.5.20** một lần trong Chrome để bật tính năng này.
 
 Tỷ lệ khung hình và thời lượng là yêu cầu trong prompt. Kiểm tra tệp thực tế để xác nhận thông số đầu ra. [Thông số đo bằng ffprobe trong Muse Manual](https://github.com/duclm1x1/Muse-Chat-MCP/blob/6c00e8c/manual/MUSE_MANUAL.md)
 

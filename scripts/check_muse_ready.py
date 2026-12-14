@@ -10,7 +10,31 @@ import httpx
 from dotenv import load_dotenv
 
 
-def check(port, expected):
+def delivery_errors(pool, target, now_ms):
+    """Stricter preflight for releases, separate from the idle heartbeat check."""
+    errors = []
+    if pool.get("queued") or any(p.get("busy") for p in pool["profiles"]):
+        errors.append("Pool is still busy")
+    seen_vision = False
+    for profile in pool["profiles"]:
+        count = profile.get("muse_tabs")
+        if type(count) is not int or count != 1:
+            errors.append(f'{profile["name"]} needs exactly one Muse tab (reported {count!r})')
+        reports = profile.get("last_delivery", {})
+        def recent(result):
+            return (result.get("ok") is True and result.get("version") == target
+                    and 0 <= now_ms - result.get("finished_ms", 0) <= 3600000)
+        if not recent(reports.get("video", {})):
+            errors.append(f'{profile["name"]} needs a successful video delivery in the last hour')
+        if any(event.get("ok") is False for event in reports.values()):
+            errors.append(f'{profile["name"]} has unresolved delivery failures')
+        seen_vision |= recent(reports.get("vision", {}))
+    if not seen_vision:
+        errors.append("Missing a recent vision response in this gateway session")
+    return errors
+
+
+def check(port, expected, production=False):
     root = Path(__file__).resolve().parents[1]
     if str(root) not in sys.path:
         sys.path.insert(0, str(root))
@@ -44,9 +68,12 @@ def check(port, expected):
         version = p.get("extension_version", "?")
         ok = (p.get("online") and p.get("ready") and not p.get("recovering")
               and not p.get("reload") and version == target)
-        print(p["name"], version, "ready" if ok else "check", "busy" if p.get("busy") else "")
+        print(p["name"], version, "ready" if ok else "check", "tabs", p.get("muse_tabs", "?"),
+              "busy" if p.get("busy") else "")
         if not ok:
             errors.append(f'{p["name"]} needs attention')
+    if production:
+        errors.extend(delivery_errors(pool, target, int(time.time()*1000)))
     for message in errors:
         print(message)
     return not errors
@@ -56,12 +83,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--expected", type=int, default=5)
+    parser.add_argument("--production", action="store_true", help="Require recent delivery evidence from this gateway session")
     parser.add_argument("--wait", type=float, default=0, help="Allow startup time in seconds")
     args = parser.parse_args()
     until = time.monotonic() + min(120, max(0, args.wait))
     while True:
         try:
-            if check(args.port, args.expected):
+            if check(args.port, args.expected, args.production):
                 raise SystemExit(0)
         except (httpx.HTTPError, OSError, KeyError, ValueError) as error:
             print(f"Studio check failed: {error}")

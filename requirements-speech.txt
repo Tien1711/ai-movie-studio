@@ -1,0 +1,2 @@
+# Optional, used only by the local dialogue verifier
+faster-whisper==1.2.1

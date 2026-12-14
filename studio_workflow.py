@@ -2,12 +2,14 @@
 
 import asyncio
 import base64
+import hashlib
 import io
 import json
 import math
 import os
 import re
 import shutil
+import sys
 import subprocess
 import tempfile
 import time
@@ -22,6 +24,11 @@ import batch_video_engine as batch
 import comic_pipeline
 import composer
 import qc
+import short_drama
+import studio_director
+import studio_production
+import studio_review
+import studio_resources
 from cinema_pacing import (
     audit_script_pacing,
     compact_beat_plan,
@@ -83,6 +90,51 @@ def new_asset(vid, ext):
     return path
 
 
+def _clip_receipt(vid, task):
+    if not isinstance(task, str) or not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", task):
+        return None
+    return directory(vid) / "muse-receipts" / (task + ".json")
+
+
+def _clip_hash(path):
+    sha = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            sha.update(block)
+    return sha.hexdigest()
+
+
+def remember_clip(vid, idx, task, clip):
+    """Retain a verified local delivery across a crash before project commit."""
+    path = _clip_receipt(vid, task)
+    if not path or clip != asset_path(vid, clip.name) or not clip.is_file():
+        return
+    path.parent.mkdir(exist_ok=True)
+    data = dict(task=task, scene=idx, asset=clip.name, size=clip.stat().st_size, sha256=_clip_hash(clip))
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data), encoding="utf8")
+    os.replace(tmp, path)
+
+
+def recalled_clip(vid, idx, task):
+    path = _clip_receipt(vid, task)
+    if not path:
+        return None
+    try:
+        data = json.loads(path.read_text("utf8"))
+        if not isinstance(data, dict) or data.get("task") != task or data.get("scene") != idx:
+            return None
+        asset = asset_path(vid, data["asset"])
+        if (asset.suffix != ".mp4" or asset.is_symlink() or not asset.is_file()
+                or not asset.resolve().is_relative_to(directory(vid).resolve())
+                or not data["size"] or asset.stat().st_size != data["size"]
+                or _clip_hash(asset) != data["sha256"]):
+            return None
+        return asset
+    except (KeyError, TypeError, ValueError, OSError):
+        return None
+
+
 def image_to_webp(source, dest):
     with Image.open(source) as im:
         if im.width * im.height > 48_000_000:
@@ -106,6 +158,13 @@ def take(s):
             "video_status",
             "prompt",
             "direction",
+            "change",
+            "staging",
+            "sound",
+            "shot_scale",
+            "beat_role",
+            "exit_state",
+            "emotional_state",
             "voiceover",
             "voice",
             "duration",
@@ -375,6 +434,9 @@ def command(vid, req):
                             "new_segment",
                             "transition_out",
                             "dialogue",
+                            "staging",
+                            "change",
+                            "sound",
                         },
                         exclude_unset=True,
                     )
@@ -387,7 +449,7 @@ def command(vid, req):
                     changed = any(
                         s.get(k) != val
                         for k, val in metadata.items()
-                        if k != "transition_out" and (s.get(k) or val)
+                        if k not in ("transition_out", "change") and (s.get(k) or val)
                     )
                     if (
                         changed
@@ -716,25 +778,49 @@ def _match_cast_speaker(raw_speaker: str, cast: list[dict]) -> str | None:
     return None
 
 
+async def prepare_story(v):
+    spec = v.get("workshop") or {}
+    if spec.get("story_mode") != "short" or spec.get("arc"):
+        return False
+    prompt = short_drama.OUTLINE
+    for attempt in range(2):
+        try:
+            result = await ask_json(prompt, short_drama.outline_input(v))
+            try:
+                spec["arc"] = short_drama.validate_outline(result)
+            except ValueError as exc:
+                raise MuseScriptFormatError(str(exc)) from exc
+            return True
+        except MuseScriptFormatError as exc:
+            if attempt:
+                raise
+            prompt += " Correct this outline error and return all seven fields: " + str(exc)[:180]
+
+
 async def write_beats(v, indexes):
     spec = v["workshop"]
+    short = spec.get("story_mode") == "short"
+    if short:
+        await prepare_story(v)
     dialogue_only = bool(
         spec.get("dialogue_only")
         or (v.get("clip_audio_mode") == "native" and not v.get("muse_narrator"))
     )
     seconds_per_scene = int(v["scenes"][0].get("duration") or 8)
-    beat_sheet = plan_beat_sheet(len(v["scenes"]), seconds_per_scene)
+    beat_sheet = short_drama.schedule(v["scenes"]) if short else plan_beat_sheet(len(v["scenes"]), seconds_per_scene)
     beat_by_index = {b["index"]: b for b in beat_sheet}
     previous = [
         {
             key: s.get(key, "")
-            for key in ("title", "prompt", "dialogue", "voiceover", "exit_state", "emotional_state")
+            for key in ("title", "prompt", "dialogue", "voiceover", "exit_state", "emotional_state",
+                        "setting", "staging", "shot_scale", "sound")
         }
         for s in v["scenes"]
         if s.get("prompt") and s["index"] < indexes[0]
     ]
     payload = {
         "topic": spec["topic"],
+        "continuity_notes": v.get("continuity_notes", ""),
         "skill": spec.get("text", ""),
         "total_scenes": len(v["scenes"]),
         "requested_scene_numbers": indexes,
@@ -757,6 +843,10 @@ async def write_beats(v, indexes):
         "opening": previous[:1],
         "preceding_beats": previous[-4:],
     }
+    if short:
+        payload.update(arc=spec["arc"], beat_plan=[beat_by_index[i] for i in indexes],
+                       full_sequence=[b["beat_role"] for b in beat_sheet],
+                       earlier_changes=[s["change"] for s in v["scenes"] if s.get("change")])
     infer_cast = indexes[0] == 1 and not v.get("cast")
     response = (
         "Output ONLY raw valid JSON with no markdown code fences, no intro text, and no explanation. "
@@ -780,7 +870,19 @@ async def write_beats(v, indexes):
         "dry (NEVER put rain inside an indoor hall). ALWAYS output dialogue as a plain string (NEVER a JSON array/list); use "
         "[on_screen] whenever the speaker is visible (including holding a mic), and ONLY use [speaker] for off-screen intercom/PA."
     )
-    if dialogue_only:
+    if short:
+        scene_contract = short_drama.RULES + (
+            " Maintain prop ownership, wardrobe, direction of travel and emotional continuity from preceding_beats."
+            " Every scene needs index, title, beat_role, shot_scale, change, staging, sound, prompt (English visual action "
+            "starting at the first frame, camera, lighting, named actors and understated performance), characters "
+            "(array of exact visible names only), setting (repeat verbatim until place or time changes), "
+            "exit_state, emotional_state, new_segment (boolean), transition_out (cut or dissolve), "
+            "dialogue (plain string, one line per speaker: 'Name [on_screen]: Vietnamese words' or an empty string "
+            "for silent action; use [offscreen] for unseen speakers), and voiceover. Only visible speakers articulate. "
+            "Do not introduce unseen cast as visible merely because someone calls their name. "
+        ) + ('voiceover must always be an empty string.' if dialogue_only else
+             'Use brief Vietnamese narration only where needed, otherwise an empty voiceover string.')
+    elif dialogue_only:
         scene_contract = (
             "Write a continuous dialogue-driven film following the supplied creative brief, skill, and beat_plan. "
             + cinematic_rules
@@ -810,12 +912,45 @@ async def write_beats(v, indexes):
             "characters (names actually visible, including anyone addressed by name), setting (place and story time, repeated verbatim within the block), "
             "new_segment (boolean), transition_out (cut or dissolve). Continue preceding_beats using exact character names."
         )
+    directed = bool(spec.get("auto_direct"))
+    if directed:
+        payload["aspect_ratio"] = v.get("aspect_ratio", "16:9")
+        scene_contract += studio_director.CONTRACT
+        if not dialogue_only:
+            scene_contract += " Narrator track only. Always leave dialogue empty."
     system_prompt = response + scene_contract
     user_prompt = json.dumps(payload, ensure_ascii=False)
+
+    def validate(data):
+        characters, rows = validate_workshop_script(data, indexes, infer_cast)
+        if short or directed:
+            try:
+                short_drama.check_changes(v, rows, dialogue_only)
+                people = characters if infer_cast else v.get("cast", [])
+                for row in rows:
+                    if directed:
+                        short_drama.clean_fields(row, ("exit_state",), 300)
+                        if not dialogue_only and normalize_dialogue_raw(row.get("dialogue")).strip():
+                            raise ValueError("Narrator track only. Empty dialogue required.")
+                    if any(not _match_cast_speaker(name, people) for name in row.get("characters", [])):
+                        raise ValueError(f"Cảnh {row['index']} có nhân vật chưa đăng ký.")
+                    for line in normalize_dialogue_raw(row.get("dialogue")).splitlines():
+                        if not line.strip():
+                            continue
+                        speaker = line.partition(":")[0]
+                        name = _match_cast_speaker(speaker, people)
+                        if not name:
+                            raise ValueError(f"Cảnh {row['index']} cần tên người nói đúng với hồ sơ.")
+                        if ("[" not in speaker or "[on_screen]" in speaker.lower()) and not any(
+                            _match_cast_speaker(p, people) == name for p in row.get("characters", [])
+                        ):
+                            raise ValueError(f"Cảnh {row['index']} thiếu người nói trong khung hình.")
+            except ValueError as exc:
+                raise MuseScriptFormatError(str(exc)) from exc
+        return characters, rows
+
     try:
-        characters, rows = validate_workshop_script(
-            await ask_json(system_prompt, user_prompt), indexes, infer_cast
-        )
+        characters, rows = validate(await ask_json(system_prompt, user_prompt))
     except (MuseChatUnavailable, MuseScriptFormatError) as error:
         if isinstance(error, MuseChatTimeout) and len(indexes) > 1:
             # Let the outer loop checkpoint each smaller group before starting
@@ -823,14 +958,19 @@ async def write_beats(v, indexes):
             raise
         retry_prompt = system_prompt
         if isinstance(error, MuseScriptFormatError):
+            if short or directed:
+                retry_prompt += " Fix this validation error without changing the agreed ending: " + str(error)[:200]
             retry_prompt += (
                 " The previous reply could not be read. Start with { and end with }. "
                 "Use the exact keys and scene numbers requested. Do not output a bare array."
             )
         with muse_affinity_scope(uuid.uuid4().hex):
-            characters, rows = validate_workshop_script(
-                await ask_json(retry_prompt, user_prompt), indexes, infer_cast
-            )
+            characters, rows = validate(await ask_json(retry_prompt, user_prompt))
+    apply_written_beats(v, characters, rows, infer_cast, dialogue_only, beat_by_index, seconds_per_scene)
+
+
+def apply_written_beats(v, characters, rows, infer_cast, dialogue_only, beat_by_index, seconds_per_scene):
+    short = v["workshop"].get("story_mode") == "short"
     cast = []
     if infer_cast:
         for idx, character in enumerate(characters):
@@ -897,13 +1037,19 @@ async def write_beats(v, indexes):
                 source = f" [{line['delivery']}]" if line.get("delivery") else ""
                 valid_lines.append(f"{line['character']}{source}: {line['text']}")
             clean_dialogue = "\n".join(valid_lines)
-        names = ensure_addressed_characters(clean_dialogue, names, v.get("cast", []))
+        if not short:
+            names = ensure_addressed_characters(clean_dialogue, names, v.get("cast", []))
         resolve_scene_cast({"characters": names}, v.get("cast", []))
         clean_setting, clean_prompt = sanitize_indoor_weather(
             str(r.get("setting") or "")[:500], r["prompt"]
         )
         clean_prompt = sanitize_cinematic_expression(clean_prompt)
         beat_meta = beat_by_index.get(r["index"], {})
+        if short or v["workshop"].get("auto_direct"):
+            target.update(short_drama.clean_fields(r, ("change", "staging", "sound"), 300))
+        if short:
+            r["beat_role"] = beat_meta["beat_role"]
+            r.setdefault("transition_out", "cut")
         target.update(
             characters=names,
             setting=clean_setting,
@@ -1170,6 +1316,10 @@ async def produce(v, s, action, work, progress):
             (s.get("setting") or "").strip(), s["prompt"]
         )
         shot_prompt = sanitize_cinematic_expression(shot_prompt)
+        if s.get("staging"):
+            shot_prompt += "\n" + short_drama.shot_notes(s, still=True)
+        if v.get("director_notes"):
+            shot_prompt += "\n" + v["director_notes"]
         acting_guard = (
             " Natural understated film acting, realistic facial proportions, "
             "no exaggerated crying, no red swollen nose, no bulging eyes."
@@ -1225,7 +1375,8 @@ async def produce(v, s, action, work, progress):
             visual_report = await qc.evaluate_visual_consistency(
                 str(dest), ref, s.get("prompt", ""), ask_json
             )
-            if not visual_report.get("passed") and not tracking.get("resume_browser_task"):
+            if (not visual_report.get("passed") and not visual_report.get("unavailable")
+                    and not tracking.get("resume_browser_task")):
                 progress(
                     idx,
                     f"Ảnh đạt {visual_report.get('score')}/100 — tự vẽ lại tăng độ đồng nhất",
@@ -1381,6 +1532,10 @@ async def produce(v, s, action, work, progress):
             (s.get("setting") or "").strip(), s.get("prompt") or ""
         )
         clip_prompt = sanitize_cinematic_expression(clip_prompt)
+        if s.get("staging") or s.get("sound"):
+            clip_prompt += "\n" + short_drama.shot_notes(s)
+        if v.get("director_notes"):
+            clip_prompt += "\n" + v["director_notes"]
         if (v.get("visual_style") == "cinematic" and not batch.environment_only(s)
                 and "no exaggerated crying" not in clip_prompt.casefold()):
             clip_prompt = clip_prompt + " Natural understated film acting, realistic facial expressions, no exaggerated crying or bulging eyes."
@@ -1393,9 +1548,28 @@ async def produce(v, s, action, work, progress):
             "raw_studio": True,
             "reference_source": source,
         }
-        used = await batch._render_story_clip(
-            v, shot, idx, work, clip, batch._BatchCancellation(vid), progress
-        )
+        op = v.get("operation") or {}
+        task = (op.get("browser_tasks") or {}).get(str(idx)) if op.get("action") == "clip" else None
+        recovered = await asyncio.to_thread(recalled_clip, vid, idx, task) if task else None
+        def delivery_progress(i, message, extra=None):
+            nonlocal task
+            if extra and extra.get("browser_task") and i == idx:
+                task = extra["browser_task"]
+            if extra is not None:
+                return progress(i, message, extra)
+            return progress(i, message)
+        if recovered:
+            progress(idx, "Đã khôi phục tệp đúng mã lượt và SHA-256, không gửi lại Muse")
+            clip, used = recovered, shot["prompt"]
+        else:
+            used = await batch._render_story_clip(
+                v, shot, idx, work, clip, batch._BatchCancellation(vid), delivery_progress
+            )
+            if task:
+                try:
+                    await asyncio.to_thread(remember_clip, vid, idx, task, clip)
+                except OSError as exc:
+                    progress(idx, f"Không thể lưu biên nhận clip: {exc}")
         last_frame = new_asset(vid, "jpg")
         extracted = await asyncio.to_thread(
             media.extract_last_frame, str(clip), str(last_frame)
@@ -1473,6 +1647,17 @@ def inspect_final(path):
     return info
 
 
+def export_parallelism(scene_count):
+    """Bound simultaneous decodes and encoder threads on memory-limited hosts."""
+    cpu = os.cpu_count() or 4
+    try:
+        limit = int(os.environ.get("STUDIO_EXPORT_WORKERS", "4"))
+    except ValueError:
+        limit = 4
+    workers = max(1, min(scene_count, limit, studio_resources.render_slots(), cpu // 2))
+    return workers, max(1, min(4, cpu // workers))
+
+
 async def export(v, op, work, progress):
     vid = v["id"]
     narrated = op["action"] == "narrated"
@@ -1480,7 +1665,7 @@ async def export(v, op, work, progress):
     strict_clip = timing_mode == "strict_clip"
     scenes = v["scenes"]
     width, height = qc.expected_resolution_for_size(v["aspect_ratio"], "1080p")
-    prep_workers = min(len(scenes) or 1, max(2, min(4, (os.cpu_count() or 4) // 2)))
+    prep_workers, encoder_threads = export_parallelism(len(scenes))
     sem = asyncio.Semaphore(prep_workers)
     done_count = 0
 
@@ -1564,33 +1749,40 @@ async def export(v, op, work, progress):
                 color_grade=v.get("color_grade", "none"),
                 watermark_text=v.get("watermark_text", ""),
                 timing_mode=timing_mode,
-                threads=max(1, (os.cpu_count() or 4) // max(1, prep_workers)),
+                threads=encoder_threads,
             )
             target_duration = (
                 target_seconds
                 if strict_clip or not narrated
                 else max(s["duration"], speech_dur if speech else 0)
             )
-            already_qcd = bool((s.get("qc") or {}).get("passed") or s.get("qc_accepted"))
-            if not already_qcd:
-                result = await asyncio.to_thread(
-                    qc.qc_clip, str(out), target_duration, width, height, composer.TARGET_FPS
-                )
-                if not result["passed"]:
-                    s.update(qc=result, approved=False)
-                    batch.BATCH_MANAGER.update_video(
-                        vid, {"scenes": v["scenes"], **INVALID_FINAL}
-                    )
-                    raise ValueError(
-                        f"Cảnh {idx} không đạt QC trước khi ghép: "
-                        + ", ".join(result["issues"])
-                    )
-            out_dur = await asyncio.to_thread(media.get_media_duration, str(out))
+            # The normalized file has its own timeline, filters and audio mix.
+            result = await asyncio.to_thread(
+                qc.qc_clip, str(out), target_duration, width, height, composer.TARGET_FPS
+            )
+            s["export_qc"] = result
+            if not result["passed"] or ((narrated or v.get("clip_audio_mode") == "native")
+                                        and not result.get("has_audio")):
+                s.update(approved=False)
+                batch.BATCH_MANAGER.update_video(vid, {"scenes": v["scenes"], **INVALID_FINAL})
+                raise ValueError(f"Cảnh {idx} không đạt QC trước khi ghép: "
+                                 + ", ".join(result["issues"] or ["Thiếu đường tiếng"]))
+            out_dur = result["duration_s"]
             done_count += 1
             progress(idx, f"Đã chuẩn hóa xong {done_count}/{len(scenes)} cảnh")
             return str(out), out_dur, str(speech or out), spd
 
-    prepared = await asyncio.gather(*(_prepare_scene(s) for s in scenes))
+    # Re-evaluate memory between waves. Join active encoders before removing
+    # temporary files even if one scene fails its technical checks.
+    prepared = []
+    while len(prepared) < len(scenes):
+        size = min(prep_workers, studio_resources.render_slots())
+        portion = scenes[len(prepared):len(prepared) + size]
+        wave = await asyncio.gather(*(_prepare_scene(s) for s in portion), return_exceptions=True)
+        for item in wave:
+            if isinstance(item, BaseException):
+                raise item
+            prepared.append(item)
     clips = [item[0] for item in prepared]
     durations = [item[1] for item in prepared]
     speech_sources = [item[2] for item in prepared]
@@ -1622,7 +1814,16 @@ async def export(v, op, work, progress):
             if not narrated and v.get("clip_audio_mode") == "native":
                 _, lines = resolve_scene_cast(s, v.get("cast", []), require_tts_voice=False)
                 paragraphs = [narrator_text(s, v.get("muse_narrator")), *(line["text"] for line in lines)]
-                srt_scenes.append({**s, "voiceover": " ".join(filter(None, paragraphs))})
+                words = " ".join(filter(None, paragraphs))
+                cue = {**s, "voiceover": words}
+                if words and studio_review.asr_available():
+                    pos = len(srt_scenes)
+                    try:
+                        speech = await asyncio.to_thread(studio_review.speech_check, clips[pos], words)
+                        cue["_cue_bounds"] = studio_review.cue_bounds(speech, durations[pos])
+                    except Exception as exc:
+                        progress(s["index"], "Chuyển sang dò âm thanh cho phụ đề: " + str(exc)[:140])
+                srt_scenes.append(cue)
                 continue
             vo = (s.get("voiceover") or "").strip()
             if (segments := comic_speech_segments(v, s)) is not None:
@@ -1711,6 +1912,10 @@ async def export(v, op, work, progress):
     inspection["checks"] = verification["checks"]
     if not batch.BATCH_MANAGER.get_video(vid):
         raise asyncio.CancelledError()
+    # Imported and recovered projects may only have their media directory.
+    # Create output directories before moving any normalized scene.
+    for folder in ("clips", "audio", "images"):
+        (directory(vid) / folder).mkdir(parents=True, exist_ok=True)
     for s, clip, duration in zip(v["scenes"], clips, durations):
         idx = s["index"]
         s["actual_duration"] = duration
@@ -1763,7 +1968,30 @@ async def image_workers(max_concurrent=12):
         return 1
 
 
-async def produce_images(video, indexes, progress, max_workers=None, on_done=None, on_start=None):
+async def _gather_browser_jobs(jobs, sem, workers, ceiling, *, poll_seconds=8):
+    """Expand only independent work as Chrome profiles become available mid-batch."""
+    jobs = list(jobs)
+    limit = min(len(jobs), int(ceiling or workers))
+    if workers >= limit or batch.active_muse_provider() != "browser":
+        return await asyncio.gather(*jobs)
+    group = asyncio.gather(*jobs)
+    try:
+        while workers < limit:
+            completed, _ = await asyncio.wait([group], timeout=poll_seconds)
+            if completed:
+                break
+            capacity = min(limit, await image_workers(limit))
+            while workers < capacity:
+                workers += 1
+                sem.release()
+        return await group
+    finally:
+        if not group.done():
+            group.cancel()
+            await asyncio.gather(group, return_exceptions=True)
+
+
+async def produce_images(video, indexes, progress, max_workers=None, on_done=None, on_start=None, ceiling=None):
     workers = max(1, int(max_workers or len(indexes) or 1))
     sem = asyncio.Semaphore(workers)
 
@@ -1790,7 +2018,7 @@ async def produce_images(video, indexes, progress, max_workers=None, on_done=Non
                 on_done(index, err)
             return err
 
-    results = await asyncio.gather(*(draw(index) for index in indexes))
+    results = await _gather_browser_jobs((draw(index) for index in indexes), sem, workers, ceiling)
     return [error for error in results if error]
 
 
@@ -2088,8 +2316,8 @@ async def color_comic_panel(video, scene, work, progress):
                 used_safe_fallback = True
     frame = new_asset(vid, "webp")
     await asyncio.to_thread(image_to_webp, generated, frame)
-    if used_safe_fallback:
-        review = {"score": 85, "passed": True, "issues": []}
+    if used_safe_fallback and not video.get("vision_qc"):
+        review = {"score": None, "passed": None, "skipped": True, "issues": []}
     else:
         review_instruction = (
             "The last image is an intentional cutaway. Match the setting and base colors of the first panel. "
@@ -2108,9 +2336,9 @@ async def color_comic_panel(video, scene, work, progress):
             locks,
         )
     set_image(scene, frame.name)
-    scene.update(frame_approved=review["passed"], visual_qc=review)
+    scene.update(frame_approved=review["passed"] or review.get("skipped", False), visual_qc=review)
     batch.BATCH_MANAGER.update_video(vid, {"scenes": video["scenes"]})
-    if not review["passed"]:
+    if review["passed"] is False:
         raise ValueError(f"Cảnh {idx}: khung màu cần duyệt lại. " + " · ".join(review["issues"]))
 
 
@@ -2135,11 +2363,7 @@ async def render_comic(video, operation, work, progress):
                 try:
                     await color_comic_panel(video, scene, scene_work, progress)
                 except ValueError:
-                    if scene.get("frame") and (scene.get("visual_qc") or {}).get("passed") is False:
-                        scene["frame_approved"] = True
-                        manager.update_video(vid, {"scenes": video["scenes"]})
-                    else:
-                        raise
+                    raise
                 except Exception as col_err:
                     err_low = str(col_err).lower()
                     if any(k in err_low for k in (
@@ -2150,8 +2374,10 @@ async def render_comic(video, operation, work, progress):
                         frame = new_asset(vid, "webp")
                         await asyncio.to_thread(image_to_webp, asset_path(vid, scene["comic_panel"]), frame)
                         set_image(scene, frame.name)
-                        scene.update(frame_approved=True, visual_qc={"score": 80, "passed": True, "issues": []})
+                        scene.update(frame_approved=False, visual_qc={"score": None, "passed": False,
+                                     "issues": ["Chưa tô màu được khung gốc."]})
                         manager.update_video(vid, {"scenes": video["scenes"]})
+                        raise ValueError(f"Cảnh {index} đang dùng khung gốc, cần duyệt lại.") from col_err
                     else:
                         raise
 
@@ -2209,22 +2435,14 @@ async def render_comic(video, operation, work, progress):
                                 clip=fallback_clip.name,
                                 clip_frame=scene.get("frame"),
                                 error=None,
-                                qc={
-                                    "passed": True,
-                                    "checks": {"duration": "pass", "resolution": "pass", "fps": "pass", "black": "pass", "freeze": "pass"},
-                                    "issues": [],
-                                },
-                                qc_accepted=True,
+                                qc=await asyncio.to_thread(qc.qc_clip, str(fallback_clip), scene.get("duration") or 8),
+                                fallback_reason="Chuyển động từ ảnh tĩnh",
+                                qc_accepted=False,
                             )
                 manager.update_video(vid, {"scenes": video["scenes"]})
             qc_res = scene.get("qc") or {}
-            if qc_res.get("passed") is False and not scene.get("qc_accepted"):
-                checks = qc_res.get("checks") or {}
-                hard_fails = [k for k in ("resolution", "fps", "black", "freeze") if checks.get(k) == "fail"]
-                if not hard_fails:
-                    scene["qc_accepted"] = True
-                else:
-                    raise ValueError(f"Cảnh {index} cần xem lại màu, nhân vật hoặc lỗi kỹ thuật trước khi xuất.")
+            if qc_res.get("passed") is not True and not scene.get("qc_accepted"):
+                raise ValueError(f"Cảnh {index} cần xem lại màu, nhân vật hoặc lỗi kỹ thuật trước khi xuất.")
             scene["approved"] = True
             manager.update_video(vid, {"scenes": video["scenes"]})
 
@@ -2234,7 +2452,7 @@ async def render_comic(video, operation, work, progress):
     return await export(video, {**operation, "action": action}, work, progress)
 
 
-async def produce_clip_segments(video, segments, workers, progress, on_start=None, on_done=None):
+async def produce_clip_segments(video, segments, workers, progress, on_start=None, on_done=None, ceiling=None):
     """Chạy song song nhiều phân đoạn clip độc lập (mỗi phân đoạn chạy tuần tự để giữ Last Frame)."""
     sem = asyncio.Semaphore(max(1, workers))
     errors: list[str] = []
@@ -2244,7 +2462,7 @@ async def produce_clip_segments(video, segments, workers, progress, on_start=Non
 
     async def _run_segment(seg_indexes):
         async with sem:
-            for idx in seg_indexes:
+            for position, idx in enumerate(seg_indexes):
                 if interrupted.is_set() or batch._BatchCancellation(vid).is_set():
                     return
                 scene = selected_scene(video, idx)
@@ -2268,9 +2486,15 @@ async def produce_clip_segments(video, segments, workers, progress, on_start=Non
                         vid, {**INVALID_FINAL, "scenes": video["scenes"]}
                     )
                 if failure and video.get("chain_fallback_mode") == "stop":
+                    for skipped in seg_indexes[position + 1:]:
+                        reason = f"Cảnh {skipped}: chờ dựng lại cảnh {idx} để nối khung hình."
+                        selected_scene(video, skipped)["error"] = reason
+                        errors.append(reason)
+                        if on_done:
+                            on_done(skipped, reason)
                     break
 
-    await asyncio.gather(*(_run_segment(seg) for seg in segments))
+    await _gather_browser_jobs((_run_segment(seg) for seg in segments), sem, workers, ceiling)
     return errors
 
 
@@ -2477,6 +2701,9 @@ def run(video):
 
     manager.update_video(vid, {"status": "running"})
     try:
+        if op["action"] == "production":
+            asyncio.run(studio_production.execute(sys.modules[__name__], video))
+            return
         if op["action"] == "comic":
             if op.get("active"):
                 raise ValueError("Lượt dựng bị gián đoạn. Bấm Tiếp tục dựng truyện tranh.")
@@ -2539,7 +2766,7 @@ def run(video):
                     reference_mode=video.get("reference_mode", "chain"),
                 )
                 step_label = f"Đang dựng song song {len(segments)} phân đoạn ({clip_workers} luồng)"
-            if clip_workers > 1 and len(segments) > 1:
+            if len(segments) > 1 and (clip_workers > 1 or batch.active_muse_provider() == "browser"):
                 if not manager.update_video(
                     vid,
                     {
@@ -2549,7 +2776,8 @@ def run(video):
                 ):
                     return
                 asyncio.run(produce_clip_segments(
-                    video, segments, clip_workers, progress, on_start=start_scene, on_done=finish_scene
+                    video, segments, clip_workers, progress, on_start=start_scene, on_done=finish_scene,
+                    ceiling=op.get("max_concurrent", 12),
                 ))
                 op["pending"] = []
                 op["active"] = []
@@ -2564,7 +2792,7 @@ def run(video):
                 )
         if op["action"] == "image" and op["pending"]:
             img_workers = asyncio.run(image_workers(op.get("max_concurrent", 12)))
-            if img_workers > 1 and len(op["pending"]) > 1:
+            if len(op["pending"]) > 1 and (img_workers > 1 or batch.active_muse_provider() == "browser"):
                 total_imgs = len(op["pending"])
                 done_imgs = 0
                 if not manager.update_video(
@@ -2581,12 +2809,12 @@ def run(video):
                     done_imgs += 1
                     finish_scene(
                         done_idx, _err,
-                        current_step=f"Đã xử lý {done_imgs}/{total_imgs} ảnh ({img_workers} luồng liên tục)",
+                        current_step=f"Đã xử lý {done_imgs}/{total_imgs} ảnh",
                     )
 
                 asyncio.run(produce_images(
                     video, list(op["pending"]), progress, max_workers=img_workers,
-                    on_done=_on_image_done, on_start=start_scene,
+                    on_done=_on_image_done, on_start=start_scene, ceiling=op.get("max_concurrent", 12),
                 ))
                 op["pending"] = []
                 op["active"] = []
@@ -2599,6 +2827,9 @@ def run(video):
                         "scenes": video["scenes"],
                     },
                 )
+        if op["action"] == "write" and asyncio.run(prepare_story(video)):
+            if not manager.update_video(vid, {"workshop": video["workshop"], "current_step": "Đã chốt mạch truyện"}):
+                return
         chunk_size = (
             3 if (video.get("workshop") or {}).get("dialogue_only") else 6
         ) if op["action"] == "write" else 1

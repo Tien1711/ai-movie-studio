@@ -5058,6 +5058,9 @@ async def health_check():
     return {
         "studio": True,
         "studio_build": SERVER_BUILD,
+        "speech_check_available": studio_routes.studio_review.asr_available(),
+        "export_worker_limit": studio_routes.wf.export_parallelism(4)[0],
+        "available_memory_mb": studio_routes.wf.studio_resources.free_mb(),
         "muse2api": result["ready"],
         "muse_provider": MUSE_PROVIDER,
         "muse_url": MUSE_API_URL,

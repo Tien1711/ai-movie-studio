@@ -44,7 +44,4 @@ jobs:
       - run: node --test scripts/test_muse_browser_gateway.mjs
       - run: >-
           python -m pytest -q
-          --ignore=test_audit_fixes.py
-          --ignore=test_new_audit_fixes.py
-          --ignore=test_e2e_video_subtitles.py
           --ignore=test_tts_multi_engine.py

@@ -294,7 +294,7 @@ def test_color_comic_panel_softens_and_recovers_on_muse_refusal(tmp_path, monkey
     assert scene["frame_approved"] is True
 
 
-def test_render_comic_skips_blocking_color_review_halt(tmp_path, monkeypatch):
+def test_render_comic_blocks_failed_color_review_and_duration(tmp_path, monkeypatch):
     vid = "bv_87654322"
     monkeypatch.setattr(wf.batch, "BATCH_DIR", tmp_path)
     (tmp_path / vid).mkdir()
@@ -334,13 +334,19 @@ def test_render_comic_skips_blocking_color_review_halt(tmp_path, monkeypatch):
     monkeypatch.setattr(wf, "produce", fake_produce)
     monkeypatch.setattr(wf, "export", AsyncMock(return_value={"ok": True}))
 
-    assert asyncio.run(wf.render_comic(video, {}, tmp_path, lambda *_: None)) == {"ok": True}
-    assert scene["frame_approved"] is True
+    with pytest.raises(ValueError, match="khung màu"):
+        asyncio.run(wf.render_comic(video, {}, tmp_path, lambda *_: None))
+    assert scene["frame_approved"] is False
     assert scene["visual_qc"]["passed"] is False
-    assert scene["approved"] is True
+    scene["frame_approved"] = True
+    with pytest.raises(ValueError, match="lỗi kỹ thuật"):
+        asyncio.run(wf.render_comic(video, {}, tmp_path, lambda *_: None))
+    assert not scene.get("approved")
+    wf.export.assert_not_awaited()
 
 
-def test_render_comic_falls_back_to_ken_burns_on_clip_refusal(tmp_path, monkeypatch):
+@pytest.mark.parametrize("valid", [False, True])
+def test_render_comic_falls_back_to_ken_burns_on_clip_refusal(tmp_path, monkeypatch, valid):
     vid = "bv_87654323"
     monkeypatch.setattr(wf.batch, "BATCH_DIR", tmp_path)
     (tmp_path / vid).mkdir()
@@ -373,6 +379,13 @@ def test_render_comic_falls_back_to_ken_burns_on_clip_refusal(tmp_path, monkeypa
     monkeypatch.setattr(wf.batch, "_convert_image_and_audio_to_clip", fake_ken_burns)
     monkeypatch.setattr(wf, "export", AsyncMock(return_value={"ok": True}))
 
+    if not valid:
+        with pytest.raises(ValueError, match="lỗi kỹ thuật"):
+            asyncio.run(wf.render_comic(video, {}, tmp_path, lambda *_: None))
+        assert not scene["qc"]["passed"] and not scene.get("approved")
+        wf.export.assert_not_awaited()
+        return
+    monkeypatch.setattr(wf.qc, "qc_clip", lambda *_: {"passed": True, "checks": {}, "issues": []})
     assert asyncio.run(wf.render_comic(video, {}, tmp_path, lambda *_: None)) == {"ok": True}
     assert scene["clip"].endswith(".mp4")
     assert scene["approved"] is True

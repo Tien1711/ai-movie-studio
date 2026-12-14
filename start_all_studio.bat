@@ -46,12 +46,15 @@ if errorlevel 1 (
     exit /b 1
 )
 
-start "Muse worker recovery" /min "%NODE_EXE%" --env-file=.env scripts\muse_pool_watch.mjs 8000
+set "STUDIO_PYTHON=%PYTHON_EXE%"
+start "Muse worker recovery" /min "%NODE_EXE%" --env-file=.env scripts\muse_pool_watch.mjs 8000 "%BASE_DIR%" --supervise
+call :wait_workers 8000
+if errorlevel 1 echo [CANH BAO] Kiem tra phien ban va ket noi Muse o tren. Studio van mo de xem du an.
 set "CHROME=C:\Program Files\Google\Chrome\Application\chrome.exe"
 if not exist "%CHROME%" set "CHROME=C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"
 set "CHROME_FLAGS=--disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling --disable-features=CalculateNativeWinOcclusion"
 
-echo [OK] Studio da san sang! Dang mo http://127.0.0.1:8000 ...
+echo Dang mo http://127.0.0.1:8000 ...
 if exist "%CHROME%" (
     start "" "%CHROME%" %CHROME_FLAGS% --profile-directory="Default" "http://127.0.0.1:8000"
 ) else (
@@ -61,7 +64,8 @@ endlocal
 exit /b 0
 
 :production
-set "RELEASE=E:\AI-Movie-Studio-Production"
+set "RELEASE=%STUDIO_RELEASE_DIR%"
+if not defined RELEASE set "RELEASE=E:\AI-Movie-Studio-Production"
 if not exist "%RELEASE%\app.py" (
     echo [LOI] Khong tim thay ban Studio 8001 tai %RELEASE%
     exit /b 1
@@ -75,9 +79,9 @@ if errorlevel 1 (
     start "AI Movie Studio 8001" /min /D "%RELEASE%" "%PYTHON_EXE%" -m dotenv -f "%BASE_DIR%\.env" run --no-override -- "%PYTHON_EXE%" app.py
     ping -n 6 127.0.0.1 >nul
 )
-start "Muse worker recovery" /min "%NODE_EXE%" --env-file=.env scripts\muse_pool_watch.mjs 8001 "%RELEASE%"
-call "%BASE_DIR%\start_muse_browsers_silent.bat"
-"%PYTHON_EXE%" scripts\check_muse_ready.py --port 8001 --wait 45
+set "STUDIO_PYTHON=%PYTHON_EXE%"
+start "Muse worker recovery" /min "%NODE_EXE%" --env-file=.env scripts\muse_pool_watch.mjs 8001 "%RELEASE%" --supervise
+call :wait_workers 8001
 if errorlevel 1 (
     echo Studio chua san sang. Xem cac loi phia tren truoc khi dung phim.
     pause
@@ -85,3 +89,14 @@ if errorlevel 1 (
 )
 start "" "http://127.0.0.1:8001/"
 endlocal
+exit /b 0
+
+:wait_workers
+setlocal
+set "MUSE_RECOVER_ONLY=1"
+call "%BASE_DIR%\start_muse_browsers_silent.bat"
+"%PYTHON_EXE%" scripts\check_muse_ready.py --port %1 --wait 60
+if not errorlevel 1 exit /b 0
+rem Allow the extension to recover its existing tab.
+"%PYTHON_EXE%" scripts\check_muse_ready.py --port %1 --wait 35
+exit /b %errorlevel%

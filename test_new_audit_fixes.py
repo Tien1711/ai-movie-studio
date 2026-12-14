@@ -3,7 +3,8 @@ import os
 import sys
 import json
 import time
-import httpx
+import pytest
+from fastapi.testclient import TestClient
 from pathlib import Path
 from PIL import Image
 
@@ -24,7 +25,16 @@ from composer import burn_subtitles
 
 BASE_URL = "http://localhost:8000"
 
-def test_all_new_audit_points():
+def test_all_new_audit_points(tmp_path, monkeypatch):
+    import batch_video_engine as engine
+    from app import app
+    BATCH_DIR = tmp_path / "_batch_videos"
+    BATCH_DIR.mkdir()
+    for key, path in dict(WORKSPACE_DIR=tmp_path, BATCH_DIR=BATCH_DIR,
+                          QUEUE_FILE=BATCH_DIR/"batch_queue.json", QUEUE_BAK_FILE=BATCH_DIR/"batch_queue.json.bak").items():
+        monkeypatch.setattr(engine, key, path)
+    monkeypatch.setattr(engine, "start_batch_worker", lambda: None)
+    BATCH_MANAGER._write_queue([])
     print("=" * 60)
     print("KIỂM THỬ CÁC ĐIỂM SỬA THEO BÁO CÁO AUDIT MỚI NHẤT")
     print("=" * 60)
@@ -40,7 +50,7 @@ def test_all_new_audit_points():
     assert is_safe_video_id("bv_a1b2-c3d4_e5")
 
     # API kiểm tra reject invalid video_id (400 hoặc 422)
-    with httpx.Client(base_url=BASE_URL, timeout=10) as client:
+    with TestClient(app, base_url=BASE_URL, headers={"Origin": BASE_URL}) as client:
         r_del = client.delete("/api/batch-videos/../workspace")
         assert r_del.status_code in (400, 404), f"Path traversal delete must fail, got {r_del.status_code}"
 
@@ -156,14 +166,10 @@ def test_all_new_audit_points():
 
     # 8. [Medium] No hardcoded Muse secret key
     print("\n--- 8. Kiểm tra không hardcode default key trong batch engine ---")
-    old_m2 = os.environ.get("MUSE2API_KEY")
-    old_m = os.environ.get("MUSE_API_KEY")
-    if "MUSE2API_KEY" in os.environ: del os.environ["MUSE2API_KEY"]
-    if "MUSE_API_KEY" in os.environ: del os.environ["MUSE_API_KEY"]
+    monkeypatch.delenv("MUSE2API_KEY", raising=False)
+    monkeypatch.delenv("MUSE_API_KEY", raising=False)
     res_no_key = _generate_scene_image("test prompt", "9:16", BATCH_DIR / "dummy.webp")
     assert res_no_key is False, "Khi thiếu env API key, _generate_scene_image phải trả False thay vì dùng default key!"
-    if old_m2: os.environ["MUSE2API_KEY"] = old_m2
-    if old_m: os.environ["MUSE_API_KEY"] = old_m
     print("✅ [Medium] Env Key PASS: Không còn key mặc định hardcode.")
 
     # 9. [Low] Monotonic non-duplicating order_num
@@ -190,4 +196,4 @@ def test_all_new_audit_points():
     print("=" * 60)
 
 if __name__ == "__main__":
-    test_all_new_audit_points()
+    raise SystemExit(pytest.main([__file__]))

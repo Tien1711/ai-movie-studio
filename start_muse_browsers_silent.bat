@@ -1,6 +1,8 @@
 @echo off
 chcp 65001 >nul
 setlocal
+rem Never spawn another tab to recover an already open Muse document.
+if /I "%~1"=="--repair-stalled" exit /b 0
 
 echo ================================================================
 echo  AI Movie Studio - Mo 5 Chrome Profile cu chay ngam (An Taskbar)
@@ -25,7 +27,7 @@ pushd "%~dp0" || exit /b 1
 set "ENV_FLAG="
 if exist ".env" set "ENV_FLAG=--env-file=.env"
 for /f "delims=" %%P in ('node %ENV_FLAG% scripts\muse_worker_profiles.mjs') do (
-    start "" "%CHROME%" %FLAGS% --profile-directory="Profile %%P" "https://muse.ai/"
+    start "" "%CHROME%" %FLAGS% --profile-directory="Profile %%P"
     set "STARTED=1"
     ping -n 2 127.0.0.1 >nul
 )

@@ -1,15 +1,44 @@
 # -*- coding: utf-8 -*-
 import os
-import sys
+import subprocess
+import pytest
 import time
 import httpx
-from pathlib import Path
+from fastapi.testclient import TestClient
 
 BASE_URL = "http://localhost:8000"
 
-def test_render_with_subs():
+def isolated_client(tmp_path, monkeypatch):
+    import app
+    import batch_video_engine as engine
+    import composer
+    folder = tmp_path / "_batch_videos"
+    folder.mkdir()
+    for key, path in dict(WORKSPACE_DIR=tmp_path, BATCH_DIR=folder,
+                          QUEUE_FILE=folder/"batch_queue.json", QUEUE_BAK_FILE=folder/"batch_queue.json.bak").items():
+        monkeypatch.setattr(engine, key, path)
+    monkeypatch.setattr(app, "BATCH_DIR", folder)
+    monkeypatch.setattr(engine, "start_batch_worker", lambda: None)
+    manager = engine.BATCH_MANAGER
+    manager._write_queue([])
+    v = manager.add_batch(prompts=["Bến Lau"], mode="character", auto_run=False)[0]
+    path = folder / v["id"]
+    path.mkdir(exist_ok=True)
+    subprocess.run([composer.FFMPEG, "-nostdin", "-v", "error", "-f", "lavfi",
+                    "-i", "testsrc2=size=480x270:rate=24:duration=2", "-c:v", "libx264",
+                    str(path/"raw.mp4")], check=True, timeout=30)
+    composer.create_srt([dict(voiceover="Mình về bến thôi.", duration=2)], str(path/"subtitles.srt"))
+    composer.burn_subtitles(str(path/"raw.mp4"), str(path/"subtitles.srt"),
+                            str(path/"final.mp4"), raise_on_error=True)
+    manager.update_video(v["id"], dict(status="completed", include_subtitles=True,
+                                       final_video_url="/video", srt_url="/subtitles"))
+    return TestClient(app.app, base_url=BASE_URL, headers={"Origin": BASE_URL})
+
+
+def test_render_with_subs(tmp_path, monkeypatch):
     print("Testing end-to-end render with subtitles & character mode...")
-    with httpx.Client(base_url=BASE_URL, timeout=30) as client:
+    live = os.environ.get("STUDIO_TEST_LIVE_RENDER") == "1"
+    with (httpx.Client(base_url=BASE_URL, timeout=30) if live else isolated_client(tmp_path, monkeypatch)) as client:
         # Kiểm tra xem có video đã hoàn tất sẵn trong hàng đợi để kiểm tra nhanh (fast mode) hay tạo mới
         queue_res = client.get("/api/batch-videos/queue").json()
         completed_vids = [
@@ -21,6 +50,7 @@ def test_render_with_subs():
             vid_id = completed_vids[0]["id"]
             print(f"Sử dụng video thành phẩm sẵn có '{vid_id}' để xác minh subtitles & stream video...")
         else:
+            assert live, "Missing isolated subtitle fixture"
             # Tạo 1 video 3 cảnh và chờ với timeout thực tế 360s (tránh timeout khi Muse2API tải chậm)
             res = client.post("/api/batch-videos/create", json={
                 "prompts": ["Bí ẩn căn nhà gỗ trong rừng sâu"],
@@ -63,4 +93,4 @@ def test_render_with_subs():
         print(f"✅ Final MP4 video with subtitles verified! Size: {len(mp4_res.content)} bytes")
 
 if __name__ == "__main__":
-    test_render_with_subs()
+    raise SystemExit(pytest.main([__file__]))

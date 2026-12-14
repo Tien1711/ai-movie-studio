@@ -1,11 +1,11 @@
-import { createReadStream, rmSync, statSync } from 'node:fs';
+import { createReadStream, rmSync, lstatSync, linkSync } from 'node:fs';
 import { appendFile, copyFile, mkdir, mkdtemp, open, readdir, rename, rm, rmdir, stat } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
 export const MEDIA_LIMIT = { video: 500 * 1024 * 1024, image: 50 * 1024 * 1024 };
 export const MEDIA_PATH = '/v1/browser-media/';
-const MEDIA_TTL = 60 * 60 * 1000;
+export const MEDIA_TTL = 24 * 60 * 60 * 1000;
 const CHUNK_LIMIT = 256 * 1024;
 const MEDIA_FILES = /^([a-f0-9-]{36})\.(mp4|webm|png|jpg|webp|gif|partial)$/;
 const TYPES = {
@@ -27,8 +27,12 @@ export function mediaExtension(head, kind) {
 }
 
 export class BrowserMediaFiles {
-  constructor(dir) {
+  constructor(dir, cacheBytes = 4 * 1024 ** 3) {
     this.dir = dir;
+    this.cacheBytes = cacheBytes;
+    this.readers = new Map();
+    this.delivered = new Set();
+    this.pruning = Promise.resolve();
   }
 
   discard(id) {
@@ -68,7 +72,16 @@ export class BrowserMediaFiles {
     if (!ext) throw new Error('Muse không trả về tệp ' + (kind === 'video' ? 'video' : 'ảnh') + ' hợp lệ.');
     const file = randomUUID() + '.' + ext;
     await rename(path, join(this.dir, file));
-    await this.prune(file);
+    // Retain a second directory entry for the exact same bytes until normal
+    // eviction. A lost primary name must not cause a second Muse generation.
+    if (kind === 'video') {
+      try { linkSync(join(this.dir, file), join(this.dir, file + '.hold')); }
+      catch (err) { console.warn('Muse cache link unavailable:', err.code); }
+    }
+    // A cleanup failure must not turn a successfully published clip into a failed job.
+    this.pruning = this.pruning.then(() => this.prune(file)).catch(error =>
+      console.error('Muse cache cleanup:', error.message));
+    await this.pruning;
     return MEDIA_PATH + file;
   }
 
@@ -109,42 +122,69 @@ export class BrowserMediaFiles {
     const now = Date.now();
     let total = 0;
     const files = [];
-    for (const entry of await readdir(this.dir, { withFileTypes: true })) {
-      if (!entry.isFile() || !MEDIA_FILES.test(entry.name)) continue;
-      const path = join(this.dir, entry.name);
+    const entries = await readdir(this.dir, { withFileTypes: true });
+    const names = new Set(entries.filter(item => item.isFile()).map(item => item.name));
+    for (const name of names) {
+      const primary = name.replace(/\.hold$/, '');
+      if (!MEDIA_FILES.test(primary) || this.readers.has(primary)) continue;
+      if (name !== primary && names.has(primary)) continue;
+      const path = join(this.dir, primary);
       let info;
       try {
-        info = await stat(path);
+        info = await stat(join(this.dir, name));
       } catch {
         continue;
       }
-      if (now - info.mtimeMs >= MEDIA_TTL) {
+      if (now - info.mtimeMs >= MEDIA_TTL && !this.readers.has(primary)) {
+        await rm(path + '.hold', { force: true });
         await rm(path, { force: true });
-      } else if (!entry.name.endsWith('.partial')) {
+        this.delivered.delete(primary);
+      } else if (!primary.endsWith('.partial')) {
         total += info.size;
-        if (entry.name !== currentFile) files.push({ path, stat: info });
+        if (primary !== currentFile) files.push({ path, name: primary, stat: info });
       }
     }
-    for (const { path, stat: info } of files.sort((a, b) => a.stat.mtimeMs - b.stat.mtimeMs)) {
-      if (total <= 1024 * 1024 * 1024) break;
+    // Evict downloaded files first. A preview range is not a completed download.
+    files.sort((a, b) => Number(this.delivered.has(b.name)) - Number(this.delivered.has(a.name))
+      || a.stat.mtimeMs - b.stat.mtimeMs);
+    for (const { path, name, stat: info } of files) {
+      if (total <= this.cacheBytes) break;
+      if (this.readers.has(name)) continue;
+      await rm(path + '.hold', { force: true });
       await rm(path, { force: true });
+      this.delivered.delete(name);
       total -= info.size;
     }
   }
 
-  serve(name, request, response) {
+  lookup(name) {
     const ext = MEDIA_FILES.exec(name)?.[2];
-    if (!this.dir || !TYPES[ext]) return false;
+    if (!this.dir || !TYPES[ext]) return null;
     const path = join(this.dir, name);
     let info;
     try {
-      info = statSync(path);
+      info = lstatSync(path);
     } catch (error) {
-      if (error.code === 'ENOENT') return false;
-      throw error;
+      if (error.code !== 'ENOENT') throw error;
+      if (!['mp4','webm'].includes(ext)) return null;
+      try {
+        const kept = lstatSync(path + '.hold');
+        if (!kept.isFile() || !kept.size || Date.now() - kept.mtimeMs >= MEDIA_TTL) return null;
+        linkSync(path + '.hold', path);
+        info = lstatSync(path);
+      } catch (restoreError) {
+        if (restoreError.code === 'ENOENT') return null;
+        throw restoreError;
+      }
     }
-    if (!info.isFile() || Date.now() - info.mtimeMs >= MEDIA_TTL) return false;
-    const size = info.size;
+    if (!info.isFile() || !info.size || Date.now() - info.mtimeMs >= MEDIA_TTL) return null;
+    return { path, ext, size: info.size };
+  }
+
+  serve(name, request, response) {
+    const file = this.lookup(name);
+    if (!file) return false;
+    const { path, ext, size } = file;
     let start = 0;
     let end = size - 1;
     const headers = {
@@ -170,7 +210,14 @@ export class BrowserMediaFiles {
     headers['Content-Length'] = end - start + 1;
     response.writeHead(request.headers.range ? 206 : 200, headers);
     const stream = createReadStream(path, { start, end });
-    response.on('close', () => stream.destroy());
+    this.readers.set(name, (this.readers.get(name) || 0) + 1);
+    if (!request.headers.range) response.once('finish', () => this.delivered.add(name));
+    response.once('close', () => {
+      stream.destroy();
+      const remaining = this.readers.get(name) - 1;
+      if (remaining) this.readers.set(name, remaining);
+      else this.readers.delete(name);
+    });
     stream.on('error', () => response.destroy());
     stream.pipe(response);
     return true;

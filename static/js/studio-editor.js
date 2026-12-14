@@ -559,10 +559,16 @@ async function initWorkshop() {
     btn("＋ Nạp skill", "import") +
     btn("Dán nội dung", "paste") +
     '</div><input hidden id="msSkillFile" type="file" accept=".txt,.md,.docx,.zip"></aside>' +
-    '<form id="msBrief" class="ms-film"><label class="studio-field">Chủ đề / nội dung video<textarea maxlength="1500" name="topic" required rows="4" placeholder="Nhập chủ đề và diễn biến bạn muốn kể"></textarea></label>' +
-    '<div class="studio-fields"><label class="studio-field">Độ dài <output id="msMinutes">8 phút</output><input type="range" name="minutes" min="1" max="20" value="8"></label>' +
-    '<label class="studio-field">Mỗi cảnh dài<select name="seconds"><option>6</option><option selected>8</option><option>10</option><option>12</option></select></label></div><p id="msEstimate"></p>' +
-    '<div class="studio-fields"><label class="studio-field">Khung hình<select name="ratio"><option>9:16</option><option>16:9</option><option>1:1</option></select></label>' +
+    '<form id="msBrief" class="ms-film"><h3>Từ ý tưởng đến phim</h3><label class="studio-field">Chủ đề / nội dung video<textarea maxlength="1500" name="topic" required rows="5" placeholder="Một câu là đủ. Ví dụ, người cha tìm con giữa trận Bạch Đằng khi đò chỉ còn một chỗ."></textarea></label>' +
+    '<div class="studio-actions"><button class="btn" type="button" id="msSample">Dùng mẫu Bạch Đằng</button><button class="btn" type="button" id="msCopyBrief">Sao chép prompt cho AI</button></div>' +
+    '<textarea hidden readonly id="msCopyText" rows="5" aria-label="Prompt để sao chép"></textarea>' +
+    '<p><label><input type="checkbox" checked id="msAutoDirect" style="width:auto"> Tự chọn skill và đạo diễn</label></p><p id="msProposed"></p>' +
+    '<details class="studio-details" id="msMore"><summary>Tuỳ chỉnh thời lượng, hình ảnh, nhân vật và giọng</summary>' +
+    '<label class="studio-field">Mạch truyện<select name="story_mode"><option value="auto">Tự động theo skill và thời lượng</option><option value="short">Phim ngắn · Biến cố, đảo chiều, cao trào và kết</option><option value="classic">Theo khối cảnh</option></select></label>' +
+    '<small>Chế độ phim ngắn dùng thêm một lượt lập dàn ý trước khi viết cảnh.</small>' +
+    '<div class="studio-fields"><label class="studio-field">Độ dài <output id="msMinutes">2 phút</output><input type="range" name="minutes" min="1" max="20" value="2"></label>' +
+    '<label class="studio-field">Mỗi cảnh dài<select name="seconds"><option>6</option><option selected>8</option><option>10</option><option>12</option></select></label></div>' +
+    '<div class="studio-fields"><label class="studio-field">Khung hình<select name="ratio"><option>16:9</option><option>9:16</option><option>1:1</option></select></label>' +
     '<label class="studio-field">Giọng kể<select name="voice">' +
     (voiceSelectHtml("vi-VN-HoaiMyNeural", false) ||
       '<option value="vi-VN-HoaiMyNeural">Hoài My</option>') +
@@ -573,20 +579,24 @@ async function initWorkshop() {
     btn("Từ ảnh", "portrait") +
     '</div><div id="msPortraits" class="studio-cast"></div>' +
     '<label class="studio-field" style="display:flex;align-items:center;gap:8px;cursor:pointer;margin:8px 0;"><input type="checkbox" name="dialogue_only" value="1" checked style="width:auto;margin:0;"><span><strong>Thuần thoại nhân vật</strong> (AI nói trực tiếp · không lời kể · không phụ đề)</span></label>' +
-    '<button type="submit" class="btn btn-primary">Viết kịch bản theo chủ đề</button><p role="status"></p></form></div>';
+    '</details><p id="msEstimate"></p><small>Viết, chấm hình và tạo giọng có thể tính phí riêng. Phim dừng để kiểm tra nếu có cảnh chưa đạt.</small>' +
+    '<div class="studio-actions"><button type="submit" class="btn">Chỉ viết kịch bản</button>' +
+    '<button id="msProduce" disabled type="submit" class="btn btn-primary">Tự dựng MP4 và ảnh bìa</button></div><p role="status"></p></form></div>';
+  let director;
   let chosen = "",
     cast = [];
   const refreshSkills = async () => {
     const skills = await editorApi("/api/muse-studio/skills");
     const list = el("msSkills");
     list.innerHTML =
-      '<label class="studio-field">Skill cho phim<select><option value="">Không dùng skill</option>' +
+      '<label class="studio-field">Skill cho phim<select><option value="">Theo thiết lập đạo diễn</option>' +
       skills
         .map((s) => '<option value="' + s.id + '">' + esc(s.name) + "</option>")
         .join("") +
       "</select></label>";
     const select = list.querySelector("select");
     select.value = chosen;
+    director?.update();
     select.onchange = () => {
       chosen = select.value;
     };
@@ -682,18 +692,22 @@ async function initWorkshop() {
     const n = Math.ceil((form.minutes.value * 60) / form.seconds.value);
     el("msMinutes").value = form.minutes.value + " phút";
     el("msEstimate").textContent =
-      n + " cảnh · " + n + " ảnh khung hình · tối đa " + n + " lượt tạo clip";
+      n + " cảnh · Tự dựng dùng tối đa " + (2 * n + 6) + " lượt gồm " + n + " ảnh, " + n + " clip và tối đa 6 chân dung";
   };
   form.minutes.oninput = estimate;
   form.seconds.onchange = estimate;
   estimate();
+  let busy = false;
   form.onsubmit = async (e) => {
     e.preventDefault();
-    const b = form.querySelector("[type=submit]");
-    b.disabled = true;
+    if (busy) return;
+    busy = true;
+    const produce = e.submitter?.id === "msProduce";
+    form.querySelectorAll("[type=submit]").forEach(b => b.disabled = true);
     try {
       const v = await editorApi("/api/muse-studio/workshop", "POST", {
         ...Object.fromEntries(new FormData(form)),
+        ...director?.options(produce),
         minutes: Number(form.minutes.value),
         seconds: Number(form.seconds.value),
         dialogue_only: Boolean(form.dialogue_only?.checked),
@@ -702,17 +716,30 @@ async function initWorkshop() {
         portraits: cast.filter((r) => !r.id),
       });
       studioState.selected = v.id;
+      if (v.warning) showToast("Đã lưu bản nháp. " + v.warning, "error");
+      if (v.queued && form.dialogue_only.checked && !v.speech_check)
+        showToast("Máy chưa có nhận dạng giọng để đối chiếu lời thoại.", "info");
       studioState.filter = "all";
       switchEditorView("films");
       await refreshMuseBoard();
     } catch (error) {
       form.querySelector("[role=status]").textContent = error.message;
     } finally {
-      b.disabled = false;
+      busy = false;
+      form.querySelector("[type=submit]").disabled = false;
+      director?.update();
     }
   };
   await loadStudioCatalog();
   await refreshSkills();
+  try {
+    director = studioDirector.setup(form, await editorApi("/api/muse-studio/director"), el("msSkills"));
+  } catch (error) {
+    el("msMore").open = true;
+    el("msAutoDirect").checked = el("msAutoDirect").disabled = false;
+    ["msAutoDirect", "msCopyBrief", "msSample"].forEach(id => el(id).disabled = true);
+    form.querySelector("[role=status]").textContent = "Chưa tải được đạo diễn. Vẫn có thể viết kịch bản thủ công.";
+  }
 }
 function reportFailure(error) {
   showToast(error.message || String(error), "error");
@@ -759,6 +786,21 @@ function switchEditorView(view) {
 document
   .querySelectorAll("[data-ms-view]")
   .forEach((b) => (b.onclick = () => switchEditorView(b.dataset.msView)));
+el("msStoryExample").onclick = async (event) => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    const item = await editorApi("/api/muse-studio/examples/ben-lau", "POST", {});
+    studioState.selected = item.id;
+    studioState.filter = "all";
+    switchEditorView("films");
+    await refreshMuseBoard();
+  } catch (err) {
+    reportFailure(err);
+  } finally {
+    button.disabled = false;
+  }
+};
 el("msAssistant").onsubmit = async (e) => {
   e.preventDefault();
   const form = e.currentTarget,
@@ -1099,6 +1141,14 @@ function drawGuidedBoard(board, v) {
         )
         .join("") +
       "</div>";
+  const arc = v.workshop?.arc;
+  if (arc) {
+    const fields = {hook:"Hai giây đầu",question:"Điều khán giả muốn biết",stakes:"Điều có thể mất",
+      plant:"Chi tiết gieo trước",reversal:"Đảo chiều",choice:"Lựa chọn",payoff:"Hình ảnh kết"};
+    html += '<details class="ms-film" open><summary><strong>Mạch truyện</strong></summary>' +
+      Object.entries(fields).map(([k,label]) => '<p><strong>' + label + '</strong> · ' + esc(arc[k] || "") + '</p>').join("") +
+      '</details>';
+  }
   const estSpeechSec = (s) => {
     if (Number.isFinite(Number(s.speech_duration)) && Number(s.speech_duration) > 0)
       return { sec: Number(s.speech_duration), exact: true };
@@ -1144,9 +1194,13 @@ function drawGuidedBoard(board, v) {
     action("Ghép clip · giữ tiếng AI", "compose", approvedClips !== total) +
     action("Dựng phim có lời kể", "narrated", !stillMode, "btn-primary") +
     action("Ảnh & giọng Muse", "cast-locks") +
+    (!v.comic ? action("Sản xuất tự động", "produce-film", done) +
+      action("Kiểm tra clip", "audit-film", !clips) : "") +
+    (done ? action("Chọn ảnh bìa", "film-covers") : "") +
     action("Thiết lập", "settings") +
     action("Dựng lại", "rebuild", written !== total) +
     "</div>";
+  if (v.production_report) html += productionSummary(v.production_report);
   if (busy)
     html += '<p role="status">' + esc(v.current_step || "Đang xử lý") + "</p>";
   if (v.continuity_warnings?.length)
@@ -1201,6 +1255,8 @@ function drawGuidedBoard(board, v) {
       .join("") +
     "</div>";
   const beatRoleLabels = {
+    HOOK:"Biến cố mở màn", STAKES:"Cái giá", ATTEMPT:"Hành động", PRESSURE:"Sức ép",
+    REVERSAL:"Đảo chiều", DILEMMA:"Giằng co", CLIMAX:"Cao trào", CONSEQUENCE:"Hệ quả", PAYOFF:"Lời đáp",
     ESTABLISH_HOOK: "Mở màn",
     INCITING_ACTION: "Châm ngòi",
     REACTION: "Phản ứng",
@@ -1303,6 +1359,9 @@ function drawGuidedBoard(board, v) {
       '</small></div><span class="ms-badge">' +
       st +
       "</span></header>" +
+      (s.change ? '<div style="padding:8px 12px"><strong>' + esc(s.change) + '</strong>' +
+        '<details><summary>Chỉ đạo cảnh</summary><p>' + esc(s.staging || "") +
+        '</p><p>Âm thanh · ' + esc(s.sound || "") + '</p></details></div>' : "") +
       '<div class="ms-pair"><div><div class="ms-media" style="position:relative;">' +
       (s.frame
         ? '<img loading="lazy" src="' +
@@ -1538,12 +1597,87 @@ async function stage(v, action, indexes = [], extra = {}) {
     await refreshMuseBoard();
   }
 }
+function productionSummary(r) {
+  const rows = Object.entries(r.scenes || {});
+  const count = rows.filter(([, s]) => s.passed).length;
+  const title = r.finished ? (r.passed ? "Đã kiểm tra" : "Cần xem lại") : "Đang kiểm tra";
+  return '<details class="ms-review"' + (r.finished && !r.passed ? ' open' : '') +
+    '><summary>' + title + ' · ' + count + '/' + rows.length + ' cảnh đạt</summary>' +
+    (r.error ? '<p class="studio-error">' + esc(r.error) + '</p>' : '') +
+    (r.cover_error ? '<p>Ảnh bìa · ' + esc(r.cover_error) + '</p>' : '') +
+    (r.counts ? '<p>Đã dùng ' + Object.values(r.counts).reduce((a,b) => a+b,0) + '/' +
+      Number(r.budget) + ' lượt tạo tư liệu</p>' : '') +
+    rows.map(([idx,s]) => '<p><strong>Cảnh ' + esc(idx) + '</strong> · ' +
+      (s.passed ? 'Đạt' : esc(s.error || (s.issues || []).join(' · ') || 'Chưa xác minh')) +
+      (s.motion ? ' · Hình ' + Number(s.motion.score) + '/100' : '') +
+      (s.speech && !s.speech.passed ? '<br>Kịch bản — ' + esc(s.speech.expected) +
+        '<br>Nghe được — ' + esc(s.speech.transcript || 'Không rõ') : '') + '</p>').join('') +
+    '</details>';
+}
+
+async function productionDialog(v, audit) {
+  const url = "/api/muse-studio/" + encodeURIComponent(v.id) + "/production";
+  const info = await editorApi(url);
+  const canImport = !v.scenes.some(s => s.frame || s.clip || s.speech);
+  const speech = info.speech && v.clip_audio_mode === "native";
+  const remaining = v.scenes.reduce((sum,s) => sum + Number(!s.clip) + Number(!s.frame), 0) +
+    (v.scenes.some(s => !s.frame) ? (v.cast || []).filter(c => c.auto_cast && !c.avatar).length : 0);
+  const options = audit
+    ? '<p>Giữ nguyên phim và trạng thái duyệt. Mặc định chỉ kiểm tra kỹ thuật trên máy.</p>' +
+      '<label><input type="checkbox" name="motion"> Gửi các khung hình mẫu tới Muse để so nhân vật, đạo cụ và điểm nối</label>'
+    : '<p>Viết phần còn thiếu, dựng và kiểm tra qua Muse, sau đó xuất khi mọi cảnh đạt. Hạn mức tính theo lượt tạo tư liệu, không bao gồm lệnh viết, chấm điểm hay chi phí dịch vụ.</p>' +
+      '<label>Giới hạn lượt tạo ảnh và clip<input type="number" min="0" max="600" required name="budget" value="' +
+      Math.min(remaining, 600) + '"></label>' +
+      '<label>Lượt dựng lại tối đa mỗi cảnh trong hạn mức<input type="number" min="0" max="2" name="retries" value="0" required></label>' +
+      '<label>Số luồng tối đa<input type="number" min="1" max="12" name="workers" value="5" required></label>' +
+      (canImport && info.sources.length ? '<label>Nhập nhân vật và giọng từ tập<select name="source"><option value="">Giữ hồ sơ hiện tại</option>' +
+        info.sources.map(s => '<option value="' + esc(s.id) + '">' + esc(s.title) + '</option>').join('') +
+        '</select></label>' : '') +
+      '<label>Ghi nhớ xuyên tập<textarea name="notes" maxlength="1200" placeholder="Ánh sáng, trang phục, đạo cụ và hành động cuối tập trước">' +
+      esc(info.notes) + '</textarea></label>' +
+      '<label><input type="checkbox" name="cover" checked> Chọn ảnh bìa từ 3 phương án, giữ bìa riêng đã có</label>' +
+      '<label><input type="checkbox" name="subtitles" checked> Xuất phụ đề</label>' +
+      (info.pending.length ? '<p>Mặc định tìm lại lượt cũ bằng mã đã lưu. Nếu thiếu mã hoặc cảnh thay đổi, quy trình sẽ dừng.</p><label><input type="checkbox" name="ack"> Tôi đã kiểm tra lượt chưa xác nhận (' +
+        esc(info.pending.join(', ')) + ') và cho phép gửi mới</label>' : '');
+  return dialog(audit ? "Kiểm tra clip đã dựng" : "Sản xuất tập phim",
+    options + (speech ? '<label><input type="checkbox" name="speech" ' + (audit ? '' : 'checked') + '> Chép lời Việt trên máy và so với kịch bản</label>' +
+      (audit ? '' : '<p>Nếu clip quá dài, Studio chỉ cắt khi giữ trọn câu khớp kịch bản rồi kiểm tra lại. Lượt dựng lại dùng hạn mức đã chọn. Sai khác từ ngữ cần nghe duyệt.</p>') :
+      '<p>Đối chiếu thoại cần tiếng gốc Muse và mô hình Whisper trên máy.</p>') +
+    '<p>Chấm hình mẫu không xác nhận khớp môi từng khung. Phần thoại sai khác cần nghe lại.</p>',
+    async data => {
+      await editorApi(url, "POST", { version:v.updated_at, mode:audit ? "audit" : "produce",
+        budget:Number(data.get("budget") || 0), retries:Number(data.get("retries") || 0),
+        workers:Number(data.get("workers") || 2), speech_check:data.has("speech"),
+        motion_check:!audit || data.has("motion"), notes:data.get("notes") || "",
+        source_episode:data.get("source") || "", cover:data.has("cover"),
+        subtitles:data.has("subtitles"), acknowledge_pending:data.has("ack") });
+      await refreshMuseBoard();
+    }, audit ? "Kiểm tra" : "Bắt đầu sản xuất");
+}
+
+async function episodeCovers(v) {
+  const url = "/api/muse-studio/" + encodeURIComponent(v.id) + "/covers";
+  const { choices, generation } = await editorApi(url, "POST", {version:v.updated_at});
+  return dialog("Chọn ảnh bìa",
+    '<p>Ảnh được xếp theo độ sáng và độ nét. Khi lưu, ảnh đã chọn sẽ thay bìa cũ và được giữ khi xuất lại.</p>' +
+    choices.map((c,i) => '<label><input type="radio" name="cover" value="' + Number(c.index) +
+      '"' + (i ? '' : ' checked') + '> Giây ' + Number(c.second) +
+      '<img alt="Phương án ' + (i+1) + '" style="width:100%;max-height:200px;object-fit:contain" src="' +
+      url + '/' + Number(c.index) + '?v=' + encodeURIComponent(generation) + '"></label>').join(""),
+    async data => {
+      await editorApi(url, "POST", {version:v.updated_at, generation, selected:Number(data.get("cover"))});
+      await refreshMuseBoard();
+    }, "Dùng ảnh này");
+}
+
 async function guidedAction(v, b) {
   const op = b.dataset.do,
     scenes = v.scenes,
     i = Number(b.closest("[data-index]")?.dataset.index),
     s = scenes.find((x) => x.index === i);
   const targets = (f) => scenes.filter(f).map((x) => x.index);
+  if (op === "produce-film" || op === "audit-film") return productionDialog(v, op === "audit-film");
+  if (op === "film-covers") return episodeCovers(v);
   if (op === "layout") {
     editor.chapterLayout = !editor.chapterLayout;
     studioState.stamp = "";
@@ -1586,6 +1720,10 @@ async function guidedAction(v, b) {
           .join("") +
         voiceSelectHtml(s.voice || v.voice, false) +
         "</select></label>" +
+        (v.workshop?.story_mode === "short" ?
+          '<label>Diễn biến mới<textarea name="change" maxlength="300">' + esc(s.change || "") + '</textarea></label>' +
+          '<label>Dàn cảnh và điểm cắt<textarea name="staging" maxlength="300">' + esc(s.staging || "") + '</textarea></label>' +
+          '<label>Âm thanh<textarea name="sound" maxlength="300">' + esc(s.sound || "") + '</textarea></label>' : '') +
         '<label>Nhân vật xuất hiện (tên trong thư viện, cách nhau bằng dấu phẩy)<input name="characters" value="' +
         esc((s.characters || []).join(", ")) +
         '"></label>' +

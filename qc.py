@@ -29,6 +29,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 # Dung sai / ngưỡng QC (đơn vị giây, pixel, fps).
 QC_DURATION_TOLERANCE_S = 1.0        # thời lượng lệch tối đa cho phép
+QC_AUDIO_SHORTFALL_S = 0.25         # cho phép đệm AAC và làm tròn ở biên
 QC_BLACK_FULL_RATIO = 0.9            # đen >= 90% thời lượng = "đen hoàn toàn"
 QC_BLACK_SEGMENT_S = 2.0             # đoạn đen liên tục >= 2s = "đen kéo dài"
 QC_FREEZE_SEGMENT_S = 2.0            # đứng hình liên tục >= 2s = "đứng hình kéo dài"
@@ -243,6 +244,21 @@ def _detect_black_and_freeze(path: str, timeout: float = 120.0,
     return out
 
 
+def decoded_audio_seconds(path: str, duration: float) -> float:
+    """Measure actual samples. Container duration can hide missing audio at a cut."""
+    res = subprocess.run(
+        [_ffmpeg_exe(), "-nostdin", "-nostats", "-v", "error", "-xerror",
+         "-progress", "pipe:1", "-i", path, "-map", "0:a:0",
+         "-af", "aresample=8000,asetpts=N/SR/TB", "-ac", "1", "-f", "null", "-"],
+        capture_output=True, text=True, errors="replace",
+        timeout=max(30, duration / 5), check=True,
+    )
+    samples = re.findall(r"^out_time_us=(\d+)", res.stdout, re.MULTILINE)
+    if not samples or "progress=end" not in res.stdout:
+        raise ValueError("FFmpeg không trả thời lượng âm thanh đã giải mã")
+    return int(samples[-1]) / 1_000_000
+
+
 def qc_clip(
     path: str,
     expected_duration: Optional[float] = None,
@@ -362,6 +378,17 @@ def qc_clip(
         else:
             checks["freeze"] = "pass"
 
+    if info["has_audio"] and dur > 0:
+        try:
+            audio = decoded_audio_seconds(path, dur)
+            result["audio_duration_s"] = round(audio, 3)
+            short = dur - audio
+            checks["audio_duration"] = "fail" if short > QC_AUDIO_SHORTFALL_S else "pass"
+            if short > QC_AUDIO_SHORTFALL_S:
+                issues.append(f"Thiếu {short:.2f}s âm thanh so với thời lượng tệp {dur:.2f}s")
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            checks["audio_duration"] = "fail"
+            issues.append(f"Không kiểm tra được độ dài âm thanh: {exc}")
     result["passed"] = not issues
     return result
 
@@ -422,7 +449,8 @@ async def evaluate_visual_consistency(
     """Dùng AI Vision chấm điểm đồng nhất (0–100) + phát hiện lỗi biến dạng/chữ rác/đổi mặt."""
     sheet = build_vision_qc_contact_sheet(frame_path, anchor_data_uri)
     if not sheet:
-        return {"score": 100, "passed": True, "issues": [], "summary": "Không đọc được ảnh để chấm điểm."}
+        return {"score": None, "passed": False, "unavailable": True,
+                "issues": ["Không đọc được ảnh để chấm điểm."], "summary": "Chưa kiểm tra hình."}
     has_ref = bool(anchor_data_uri and anchor_data_uri.startswith("data:image/"))
     system = (
         "You are a strict film continuity and AI visual QC supervisor. "
@@ -442,15 +470,18 @@ async def evaluate_visual_consistency(
         raw = await ask_json_fn(system, user, reference_image=sheet)
         if not isinstance(raw, dict):
             raise ValueError("Phản hồi chấm điểm không phải JSON object.")
-        score = max(0, min(100, int(raw.get("score", 80))))
+        score = raw.get("score")
+        if type(score) is not int or not 0 <= score <= 100:
+            raise ValueError("Vision không trả điểm hợp lệ.")
         raw_issues = raw.get("issues")
         issues = [str(x).strip()[:160] for x in (raw_issues if isinstance(raw_issues, list) else []) if str(x).strip()]
         summary = str(raw.get("summary") or "").strip()[:240]
         return {
             "score": score,
-            "passed": score >= pass_threshold,
+            "passed": score >= pass_threshold and raw.get("passed", True) is True,
             "issues": issues,
             "summary": summary or (f"Đạt chuẩn đồng nhất ({score}/100)" if score >= pass_threshold else f"Cần xem lại ({score}/100)"),
         }
     except Exception as exc:
-        return {"score": None, "passed": True, "issues": [], "summary": f"Bỏ qua chấm điểm Vision ({exc})"}
+        return {"score": None, "passed": False, "unavailable": True,
+                "issues": ["Vision chưa xác nhận chất lượng ảnh."], "summary": f"Lỗi Vision ({exc})"}

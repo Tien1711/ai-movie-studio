@@ -9,6 +9,10 @@ const UPDATE_RETRY_MS = 5 * 60000;
 const storageReady = chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' });
 let watchdogBusy = false;
 let lastUpdateCheck = 0;
+let selecting;
+let observedTabs;
+let lastTabCheck = 0;
+let wakingWindow = false;
 
 function isNewerVersion(candidate, installed) {
   const version = /^\d{1,5}(?:\.\d{1,5}){0,3}$/;
@@ -74,8 +78,8 @@ async function wakeTab(tabId, { focusWindow = false } = {}) {
   if (!Number.isInteger(tabId)) return;
   const tab = await chrome.tabs.get(tabId).catch(() => null);
   if (!tab?.url?.startsWith(MUSE_ORIGIN + '/')) return;
-  // Luôn kích hoạt tab Muse bên trong cửa sổ của chính nó & khóa chống ngủ đông,
-  // KHÔNG tự bật cửa sổ lên đè màn hình làm việc của người dùng trừ khi user chủ động bấm Mở tab Muse.
+  // Normal polling never brings the window forward. Only an explicit open or
+  // the bounded recovery of a stalled worker can do that.
   await chrome.tabs.update(tab.id, { active: true, autoDiscardable: false }).catch(() => {});
   const win = await chrome.windows.get(tab.windowId).catch(() => null);
   if (win) {
@@ -87,28 +91,129 @@ async function wakeTab(tabId, { focusWindow = false } = {}) {
   }
 }
 
-async function reloadTabWithCooldown(tabId) {
+// A window hidden behind another profile can keep sending extension polls
+// while Muse itself waits for a real window focus event. Activating an already
+// active tab doesn't generate one. Only attempt this on a dedicated window.
+async function wakeStalledWindow(tabId) {
+  if (wakingWindow) return false;
+  wakingWindow = true;
+  try {
+    const session = await chrome.storage.session.get([
+      'museTabId','protectedTabId','leasedTabId','unreadySince','lastWindowWakeAt','trackedAvailability',
+    ]);
+    const now = Date.now();
+    if (session.museTabId !== tabId || session.protectedTabId || session.leasedTabId
+        || session.trackedAvailability !== 'composer_missing' || !session.unreadySince
+        || now - session.unreadySince < 10000 || now - (session.lastWindowWakeAt || 0) < 180000) return false;
+    const tab = await chrome.tabs.get(tabId);
+    if (!tab.active || tab.audible || tab.discarded || tab.pendingUrl || tab.status !== 'complete'
+        || !tab.url?.startsWith(MUSE_ORIGIN + '/')) return false;
+    const win = await chrome.windows.get(tab.windowId);
+    if (win.focused || win.type !== 'normal' || !['normal','maximized'].includes(win.state)) return false;
+    const previous = await chrome.windows.getLastFocused().catch(() => null);
+    await chrome.storage.session.set({lastWindowWakeAt:now});
+    await chrome.windows.update(win.id,{focused:true});
+    await new Promise(resolve => setTimeout(resolve,450));
+    // Never pull the user back after they have moved to another window/tab.
+    if ((await chrome.windows.get(win.id)).focused && (await chrome.tabs.get(tabId)).active) {
+      if (previous?.focused && previous.id !== win.id) {
+        await chrome.windows.update(previous.id,{focused:true})
+          .catch(() => chrome.windows.update(win.id,{focused:false}));
+      } else await chrome.windows.update(win.id,{focused:false});
+    }
+    return true;
+  } catch { return false; }
+  finally { wakingWindow = false; }
+}
+
+async function reloadTabWithCooldown(tabId, navigate = false) {
   if (!Number.isInteger(tabId)) return false;
   const { lastReloadAt = 0 } = await chrome.storage.session.get('lastReloadAt');
   if (Date.now() - lastReloadAt < RELOAD_COOLDOWN_MS) return false;
   await chrome.storage.session.set({ lastReloadAt: Date.now() });
   await wakeTab(tabId);
-  await chrome.tabs.reload(tabId).catch(() => {});
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab?.url?.startsWith(MUSE_ORIGIN + '/')) return false;
+  if (navigate) {
+    // Revisit the original route in the same tab. Keep any saved thread ID.
+    await chrome.tabs.update(tabId, { url: tab.url }).catch(() => {});
+  } else await chrome.tabs.reload(tabId, { bypassCache: true }).catch(() => {});
   return true;
 }
 
-async function findMuseTab(museTabId) {
-  if (Number.isInteger(museTabId)) {
-    const tracked = await chrome.tabs.get(museTabId).catch(() => null);
-    if (tracked?.url?.startsWith(MUSE_ORIGIN + '/')) return tracked;
+// Runs only on the Muse origin, including tabs left by older extension
+// versions. Return a boolean only, never any text from the page.
+function idleDuplicate() {
+  if (location.href !== 'https://muse.ai/' || document.readyState !== 'complete'
+      || document.hasFocus() || document.visibilityState !== 'hidden') return false;
+  if (document.querySelector('[data-testid="hatch-composer-stop-button"],[data-hatch-composer-approval-stack],'
+      + '[data-testid^="hatch-composer-attachment-"],input[type="password"],[role="dialog"],dialog[open]')) return false;
+  for (const field of document.querySelectorAll('input:not([type="hidden"]),textarea,[contenteditable="true"],[role="textbox"]')) {
+    if (field.files?.length || (field.value ?? field.textContent ?? '').trim()) return false;
   }
-  const tabs = await chrome.tabs.query({ url: MUSE_ORIGIN + '/*' }).catch(() => []);
-  const target = tabs.find(tab => tab.active && !tab.discarded) || tabs.find(tab => !tab.discarded) || tabs[0] || null;
+  return true;
+}
+
+async function museTabs() {
+  const tabs = await chrome.tabs.query({url: MUSE_ORIGIN + '/*'});
+  observedTabs = tabs.length;
+  lastTabCheck = Date.now();
+  return tabs;
+}
+
+function disposable(tab, state) {
+  return tab?.url === MUSE_ORIGIN + '/' && tab.status === 'complete'
+    && !tab.active && !tab.pinned && !tab.audible && !tab.pendingUrl && !tab.discarded
+    && tab.id !== state.museTabId && tab.id !== state.leasedTabId && tab.id !== state.protectedTabId;
+}
+
+async function pruneDuplicates(target, tabs) {
+  if (tabs.length < 2 || !chrome.scripting?.executeScript) return;
+  for (const tab of tabs) {
+    if (tab.id === target.id) continue;
+    try {
+      const keys = ['museTabId','leasedTabId','protectedTabId'];
+      const before = await chrome.storage.session.get(keys);
+      if (before.museTabId !== target.id || !disposable(tab,before)) continue;
+      const [result] = await chrome.scripting.executeScript({target:{tabId:tab.id},func:idleDuplicate});
+      if (result?.result !== true) continue;
+      const [keep, candidate, state] = await Promise.all([
+        chrome.tabs.get(target.id), chrome.tabs.get(tab.id), chrome.storage.session.get(keys),
+      ]);
+      if (state.museTabId !== target.id || !keep?.url?.startsWith(MUSE_ORIGIN + '/')
+          || !disposable(candidate,state)) continue;
+      await chrome.tabs.remove(candidate.id);
+    } catch { /* A closed, inaccessible or navigating tab is never a reason to close another one. */ }
+  }
+  await museTabs();
+}
+
+async function chooseMuseTab() {
+  const session = await chrome.storage.session.get(['museTabId','leasedTabId','protectedTabId']);
+  // A failed query is not evidence that no Muse tab exists.
+  const tabs = await museTabs();
+  let target = tabs.find(t => t.id === session.leasedTabId)
+    || tabs.find(t => t.id === session.protectedTabId)
+    || tabs.find(t => t.id === session.museTabId)
+    || tabs.find(t => t.active && !t.discarded) || tabs.find(t => !t.discarded) || tabs[0];
+  if (!target) {
+    const pending = (await chrome.tabs.query({})).find(t => t.pendingUrl?.startsWith(MUSE_ORIGIN + '/')
+      || t.url?.startsWith(MUSE_ORIGIN + '/'));
+    target = pending || await chrome.tabs.create({ url: MUSE_ORIGIN + '/', active: false });
+    await chrome.storage.session.set({lastContentPollAt:Date.now()});
+    observedTabs = 1;
+  }
   if (target?.id) {
     await chrome.storage.session.set({ museTabId: target.id });
     await preventDiscard(target.id);
+    await pruneDuplicates(target,tabs);
   }
   return target;
+}
+
+function singleMuseTab() {
+  if (!selecting) selecting = chooseMuseTab().finally(() => { selecting = null; });
+  return selecting;
 }
 
 function ensureWatchdogAlarm() {
@@ -125,15 +230,8 @@ async function watchdogTick() {
     const { link } = await chrome.storage.local.get('link');
     if (!link) return;
     const session = await chrome.storage.session.get(['museTabId', 'lastContentPollAt', 'protectedTabId']);
-    const tab = await findMuseTab(session.museTabId);
-    if (!tab) {
-      const created = await chrome.tabs.create({ url: MUSE_ORIGIN + '/', active: false }).catch(() => null);
-      if (created?.id) {
-        await chrome.storage.session.set({ museTabId: created.id, lastContentPollAt: Date.now() });
-        await wakeTab(created.id);
-      }
-      return;
-    }
+    const tab = await singleMuseTab();
+    if (!tab || tab.status === 'loading') return;
     await preventDiscard(tab.id);
     if (tab.discarded) {
       await reloadTabWithCooldown(tab.id);
@@ -158,16 +256,7 @@ async function watchdogTick() {
 }
 
 async function openMuse() {
-  const { museTabId } = await chrome.storage.session.get('museTabId');
-  if (Number.isInteger(museTabId)) {
-    const tab = await chrome.tabs.get(museTabId).catch(() => null);
-    if (tab?.url?.startsWith(MUSE_ORIGIN + '/')) {
-      await wakeTab(tab.id, { focusWindow: true });
-      return;
-    }
-  }
-  const tab = await chrome.tabs.create({ url: MUSE_ORIGIN + '/', active: false });
-  await chrome.storage.session.set({ museTabId: tab.id });
+  const tab = await singleMuseTab();
   await wakeTab(tab.id, { focusWindow: true });
 }
 
@@ -223,6 +312,9 @@ async function handle(message, sender) {
     return { enabled: false };
   }
   if (message.type === 'poll') {
+    if (Date.now() - lastTabCheck > 10000 && chrome.tabs.query) {
+      await museTabs().catch(() => { observedTabs = undefined; });
+    }
     await chrome.storage.session.set({
       lastContentPollAt: Date.now(),
       protectedTabId: message.blocked || message.needsApproval ? sender.tab.id : null,
@@ -240,18 +332,27 @@ async function handle(message, sender) {
       refreshBeforeSend: message.refreshBeforeSend === true && message.canUpdate === true
         && !message.activeId && !message.blocked && !message.needsApproval,
       extensionVersion: chrome.runtime.getManifest?.().version,
+      museTabs: observedTabs,
       ...(message.turnEvidence === 'reply' ? { turnEvidence: 'reply' } : {}),
       ...(typeof message.activeId === 'string' ? { activeId: message.activeId } : {}),
       ...(typeof message.activeThread === 'string' ? { activeThread: message.activeThread } : {}),
       ...(typeof message.availability === 'string' ? { availability: message.availability } : {}),
       ...(typeof message.stage === 'string' ? { stage: message.stage } : {}),
     }, link.token);
+    const stalled = message.availability === 'composer_missing' && message.safeToWake === true
+      && !message.activeId && !message.ready && !message.needsApproval && !message.blocked;
     if (result?.command) {
       await chrome.storage.session.set({ leasedTabId: sender.tab.id });
       await wakeTab(sender.tab.id);
+    } else if (stalled && await wakeStalledWindow(sender.tab.id)) {
+      // Let the page hydrate. Do not undo the wake with an immediate reload.
+      await chrome.storage.session.set({lastReloadAt:Date.now()});
     } else if (result?.recover === 'wake_reload') {
-      await reloadTabWithCooldown(sender.tab.id);
-    } else if (message.canUpdate === true && message.ready === true && !message.activeId
+      if (!message.needsApproval && !message.blocked) {
+        if (result.releaseLease && session.leasedTabId === sender.tab.id) await chrome.storage.session.remove('leasedTabId');
+        await reloadTabWithCooldown(sender.tab.id, message.availability === 'composer_missing');
+      }
+    } else if (((message.canUpdate === true && message.ready === true) || stalled) && !message.activeId
         && !message.blocked && !message.needsApproval && !session.leasedTabId && !result?.hold) {
       await reloadLocalUpdate(link, sender.tab.id).catch(() => {});
     }
@@ -301,12 +402,14 @@ chrome.runtime.onInstalled.addListener(async () => {
   await storageReady;
   const { link, localUpdate } = await chrome.storage.local.get(['link', 'localUpdate']);
   if (!link) return;
-  const tabs = await chrome.tabs.query({ url: MUSE_ORIGIN + '/*' }).catch(() => []);
-  const target = tabs.find(tab => tab.id === localUpdate?.tabId) || tabs.find(tab => tab.active) || tabs[0];
+  if (localUpdate?.tabId) await chrome.storage.session.set({museTabId:localUpdate.tabId});
+  const target = await singleMuseTab();
   if (target?.id) {
     await chrome.storage.session.set({ museTabId: target.id });
     await wakeTab(target.id);
-    await chrome.tabs.reload(target.id).catch(() => {});
+    if (target.status !== 'loading' && target.url?.startsWith(MUSE_ORIGIN + '/')) {
+      await chrome.scripting.executeScript({target:{tabId:target.id},files:['muse.js']}).catch(() => {});
+    }
   }
 });
 

@@ -3,23 +3,37 @@ import os
 import sys
 import json
 import time
-import httpx
+import pytest
+from fastapi.testclient import TestClient
 from pathlib import Path
 
 BASE_URL = "http://localhost:8000"
 
-def test_all():
+def test_all(tmp_path, monkeypatch):
+    import batch_video_engine as engine
+    from app import app
+    assert engine.WORKSPACE_DIR.resolve() == Path(engine.__file__).resolve().parent / "workspace"
+    batch = tmp_path / "_batch_videos"
+    batch.mkdir()
+    for key, path in dict(WORKSPACE_DIR=tmp_path, BATCH_DIR=batch,
+                          QUEUE_FILE=batch/"batch_queue.json", QUEUE_BAK_FILE=batch/"batch_queue.json.bak").items():
+        monkeypatch.setattr(engine, key, path)
+    monkeypatch.setattr(engine, "start_batch_worker", lambda: None)
+    (tmp_path / "_characters.json").write_text(json.dumps([{"name":"Lan", "id":"lan", "description":"Lan in blue"}]), "utf8")
+    def client_for_test():
+        return TestClient(app, base_url=BASE_URL, headers={"Origin":BASE_URL})
     print("=" * 60)
     print("BẮT ĐẦU KIỂM THỬ TOÀN DIỆN 13 ĐIỂM SỬA LỖI THEO REVIEW")
     print("=" * 60)
 
     # 1. Point 6: Workspace path check
     from batch_video_engine import WORKSPACE_DIR, BATCH_DIR, QUEUE_FILE, QUEUE_BAK_FILE, BATCH_MANAGER
-    expected_ws = Path(r"C:\Users\Admin\.gemini\antigravity\scratch\ai_movie_studio\workspace")
+    expected_ws = tmp_path
     assert WORKSPACE_DIR.resolve() == expected_ws.resolve(), f"Workspace mismatch: {WORKSPACE_DIR}"
     print("✅ Point 6 PASS: WORKSPACE_DIR được phân giải tương đối tự động đúng chuẩn dự án.")
 
     # 2. Point 9: Atomic write & .bak backup check
+    BATCH_MANAGER._write_queue([])
     videos_now = BATCH_MANAGER._read_queue()
     BATCH_MANAGER._write_queue(videos_now)
     assert QUEUE_FILE.exists(), "QUEUE_FILE phải tồn tại"
@@ -34,7 +48,7 @@ def test_all():
     print("✅ Point 9 PASS: Ghi nguyên tử atomic write & tự động khôi phục từ .bak khi có sự cố.")
 
     # 3. Point 14: Input validation (FastAPI / Pydantic)
-    with httpx.Client(base_url=BASE_URL, timeout=10) as client:
+    with client_for_test() as client:
         # Invalid aspect ratio
         r_bad_ratio = client.post("/api/batch-videos/create", json={
             "prompts": ["Prompt test 1"],
@@ -99,12 +113,12 @@ def test_all():
     print("✅ Point 8 PASS: Kịch bản phân cảnh đã khai triển chủ đề cụ thể của prompt vào từng cảnh, không còn chung chung.")
 
     # Point 2: Image magic bytes validation
-    dummy_bad_file = Path(r"C:\Users\Admin\.gemini\antigravity\scratch\ai_movie_studio\workspace\dummy_bad.webp")
+    dummy_bad_file = tmp_path / "dummy_bad.webp"
     dummy_bad_file.write_bytes(b"A" * 2000)
     assert _validate_image_file(dummy_bad_file) is False, "File rác byte ngẫu nhiên phải bị coi là ảnh không hợp lệ!"
     dummy_bad_file.unlink()
 
-    dummy_good_webp = Path(r"C:\Users\Admin\.gemini\antigravity\scratch\ai_movie_studio\workspace\dummy_good.webp")
+    dummy_good_webp = tmp_path / "dummy_good.webp"
     from PIL import Image
     _img = Image.new("RGB", (200, 200), color="blue")
     _img.save(str(dummy_good_webp), format="WEBP")
@@ -122,7 +136,7 @@ def test_all():
     print("✅ Point 13 PASS: Gói đăng bài mạng xã hội đã tách biệt độc lập tiêu đề, nội dung và hashtag, không lặp lại.")
 
     # 6. Point 11: Bulk Action API (run & delete)
-    with httpx.Client(base_url=BASE_URL, timeout=10) as client:
+    with client_for_test() as client:
         # Tạo 2 video draft
         create_res = client.post("/api/batch-videos/create", json={
             "prompts": ["Audit Test Video A", "Audit Test Video B"],
@@ -155,7 +169,7 @@ def test_all():
         print("✅ Point 11 (Bulk Delete) PASS: Xóa hàng loạt thành công.")
 
     # 7. Point 12: Single video /run API
-    with httpx.Client(base_url=BASE_URL, timeout=10) as client:
+    with client_for_test() as client:
         # Tạo 1 video draft
         c_res = client.post("/api/batch-videos/create", json={
             "prompts": ["Audit Single Run Test"],
@@ -231,4 +245,4 @@ def test_all():
     print("=" * 60)
 
 if __name__ == "__main__":
-    test_all()
+    raise SystemExit(pytest.main([__file__]))

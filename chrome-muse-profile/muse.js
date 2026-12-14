@@ -1,4 +1,9 @@
 (() => {
+  // Installation can attach the new worker to an existing document without
+  // reloading the chat. Only run one poll loop per extension context.
+  const workerVersion = globalThis.chrome?.runtime?.getManifest?.().version;
+  if (workerVersion && globalThis.__studioMuseWorker === workerVersion) return;
+  if (workerVersion) globalThis.__studioMuseWorker = workerVersion;
   const ROOT = '[data-hatch-composer-root]';
   const PREHYDRATION = '[data-hatch-composer-prehydration-input]';
   const TEXT_INPUT = 'textarea, input[type="text"], input:not([type])';
@@ -72,6 +77,38 @@
 
   const composerAvailable = () => editor() || composerPlaceholder();
 
+  // The server-rendered "Message" box can be focusable while chat history
+  // and the composer controls are still just placeholders.
+  function hydratedComposer(input) {
+    if (!input || document.readyState === 'loading') return false;
+    const root = composerRoot(input);
+    if (!root || root.closest('[aria-busy="true"]')) return false;
+    const controls = root.querySelector(ACTION_SLOT + ', ' + ATTACH_CONTROL)
+      || Array.from(root.querySelectorAll('button')).find(b => visible(b) && !b.disabled);
+    if (!controls) return false;
+    const last = all(MESSAGE).at(-1);
+    const busy = '[aria-busy="true"],[role="progressbar"],[data-testid*="skeleton" i]';
+    if (last && visible(last) && (last.matches(busy) || Array.from(last.querySelectorAll(busy)).some(visible))) {
+      return false;
+    }
+    if (input.closest(PREHYDRATION) && !input.isContentEditable
+        && !root.querySelector(ATTACH_CONTROL) && !root.querySelector(ACTION_SLOT + ' button')) return false;
+    return true;
+  }
+
+  let stableEditor, stableSince = 0, lastActivation = 0;
+  function readyToLease(input, now) {
+    if (!hydratedComposer(input) || connectionBlocked()) {
+      stableEditor = null;
+      return false;
+    }
+    if (stableEditor !== input) {
+      stableEditor = input;
+      stableSince = now;
+    }
+    return now - stableSince >= 2500;
+  }
+
   async function activateEditor(deadline) {
     const surface = await waitFor(composerAvailable, deadline);
     if (!surface) return null;
@@ -102,14 +139,15 @@
   async function newConversation(deadline) {
     if (visible(document.querySelector(STOP))) throw new Error('Tab Muse đang có yêu cầu chạy.');
     const previous = all(MESSAGE).find(visible);
-    const newChat = all('button, [role="button"]').find(button => {
+    const findChatButton = () => all('button, [role="button"]').find(button => {
       if (!visible(button)) return false;
       const labels = [
         button.getAttribute('aria-label'), button.title, button.innerText,
         document.getElementById(button.getAttribute('aria-describedby'))?.textContent,
       ];
-      return labels.some(label => /^(new side chat|đoạn chat phụ mới|cuộc trò chuyện phụ mới)$/i.test((label || '').normalize('NFC').trim()));
+      return labels.some(label => /^(new side chat|create side chat|đoạn chat phụ mới|cuộc trò chuyện phụ mới|tạo đoạn chat phụ(?: mới)?|mở đoạn chat phụ mới)$/i.test((label || '').normalize('NFC').trim()));
     });
+    const newChat = previous ? await waitFor(findChatButton, deadline) : findChatButton();
     if (newChat) {
       newChat.click();
       if (!await waitFor(() => composerAvailable() && (!previous || !visible(previous)), deadline)) {
@@ -454,7 +492,66 @@
     return idleMs >= (warning ? 15000 : kind === 'video' ? 150000 : kind === 'script' ? 45000 : 90000);
   }
 
-  async function run({ id, prompt, files, timeoutMs, kind, chatMode, resumeSupported, resumeThread, resumeChat }) {
+  function hasStudioMarker(node, id) {
+    // Muse can fold a long prompt or split its leading marker across spans.
+    // Match the full delimited ID, never a prefix, prompt text or nearby answer.
+    const token = '[Studio:' + id + ']';
+    return [node?.value, node?.innerText, node?.textContent].some(value =>
+      typeof value === 'string' && value.replace(/[\s\u00ad\u200b-\u200f\u2060\ufeff]/gu, '').includes(token));
+  }
+
+  function historyStep(turns, elapsed, windowMs, resume) {
+    const latest = !resume || elapsed < 6500 || elapsed >= windowMs - 6000;
+    const edge = latest ? all(MESSAGE).at(-1) || turns.at(-1) : turns[0];
+    if (!edge) return;
+    // A virtualized list can recycle the same first item when it is already
+    // at the top of the viewport. Page back by less than one viewport.
+    if (!latest) {
+      for (let box = edge.parentElement; box; box = box.parentElement) {
+        if (box.scrollHeight <= box.clientHeight + 4 || box.clientHeight < 100 ||
+            !/^(auto|scroll)$/.test(getComputedStyle(box).overflowY)) continue;
+        box.scrollBy(0, -Math.floor(box.clientHeight * .72));
+        return;
+      }
+    }
+    edge.scrollIntoView?.({ block: latest ? 'end' : 'start' });
+  }
+
+  function connectionBlocked() {
+    if (navigator.onLine === false) return true;
+    // Ignore historical errors in the chat. A visible connection banner is
+    // stronger evidence than the presence of a local, editable text field.
+    return all('[role="status"], [role="alert"], [data-testid*="connection"], [aria-live="polite"]')
+      .some(node => visible(node) && !node.closest(MESSAGE) &&
+        /^(?:reconnecting|connecting|disconnected|offline|connection lost|trying to reconnect|đang kết nối(?: lại)?|đã ngắt kết nối|mất kết nối|ngoại tuyến)[.…! ]*$/iu
+          .test((node.innerText || node.getAttribute('aria-label') || '').trim()));
+  }
+
+  async function stableInput(check, deadline, stableMs) {
+    let since = 0, previous = null;
+    return waitFor(() => {
+      const input = !connectionBlocked() && !booting() && !approvalPending() && !generating() && check();
+      if (!input || input !== previous) {
+        previous = input;
+        since = Date.now();
+        return false;
+      }
+      return Date.now() - since >= stableMs && input;
+    }, deadline);
+  }
+
+  function resumeDestination(command, here) {
+    const target = new URL(command.resumeThread);
+    if (target.origin !== here.origin) throw new Error('Địa chỉ khôi phục Muse không hợp lệ.');
+    // Muse may replace /thread/new with the assigned URL before the first
+    // heartbeat. Scan the current thread by exact marker, never send again.
+    if (command.chatMode === 'side' && /^\/thread\/new\/?$/.test(target.pathname)
+        && /^\/thread\/[\w-]+\/?$/.test(here.pathname)) return null;
+    return target.href === here.origin + here.pathname + here.search ? null : target.href;
+  }
+
+  async function run({ id, prompt, files, timeoutMs, kind, chatMode, resumeSupported, resumeThread, resumeChat, lookupMs }) {
+    const initialInteraction = interactionCount;
     const deadline = Date.now() + timeoutMs;
     liveStage = 'Đang đánh thức tab Muse (' + document.visibilityState + ')';
     if (document.visibilityState !== 'visible' || !editor()) {
@@ -487,8 +584,20 @@
         const booted = await waitFor(() => !booting() && editor(), Math.min(deadline, Date.now() + 25000));
         if (!booted) return { error: 'Muse khởi động quá lâu.', recoverTab: true };
       }
+      if (resumeSupported) {
+        liveStage = 'Chờ phiên Muse ổn định trước khi gửi';
+        const settled = await stableInput(() => {
+          const input = editor();
+          return hydratedComposer(input) ? input : null;
+        }, Math.min(deadline, Date.now()+25000),
+          Math.max(1500, 15000 - (Date.now() - lastWorkAt)));
+        if (interactionCount !== initialInteraction || approvalPending() || hasDraft(editor())) {
+          return { error: 'Tab Muse đang được thao tác. Đã giữ nguyên nội dung.' };
+        }
+        if (!settled) return {error: 'Kết nối Muse chưa ổn định, chưa gửi lệnh.', recoverTab:true};
+      }
       attach(files);
-      if (files.length) await delay(800);
+      if (files.length) await delay(1200);
     }
     const lastBeforeSend = resumeThread ? null : all(MESSAGE).at(-1) || null;
     const previousUsers = new Set(resumeThread ? [] : all(USER));
@@ -511,24 +620,47 @@
     );
     const matchesPrompt = node => {
       const text = normalizeText(node.innerText || '');
-      if (resumeSupported) return text.includes(marker);
+      if (resumeSupported) return hasStudioMarker(node, id);
       return text.includes(promptStart) && (!promptBody || text.includes(promptBody));
     };
-    const findUserTurn = () => all(USER).filter(node => !previousUsers.has(node)
-      && matchesPrompt(node)
-      && (!lastBeforeSend?.isConnected
-        || Boolean(lastBeforeSend.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING))).at(-1) || null;
+    const findUserTurn = () => {
+      // The virtual list reuses a previous DOM element for the newest turn.
+      const turns = all(USER);
+      for (let i = turns.length - 1; i >= 0; --i) {
+        const node = turns[i];
+        if (resumeSupported ? hasStudioMarker(node, id) : !previousUsers.has(node)
+          && matchesPrompt(node) && (!lastBeforeSend?.isConnected
+            || Boolean(lastBeforeSend.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING))) return node;
+      }
+      return null;
+    };
     if (!resumeThread) {
       const target = editor();
       if (!target) throw new Error('Ô chat Muse đã thay đổi. Hãy thử lại.');
-      const text = resumeSupported ? `${marker} Do not include this tracking reference in the output.\n\n${prompt}` : prompt;
+      if (interactionCount !== initialInteraction || (target.value ?? target.textContent ?? '').trim()) {
+        return { error: 'Ô chat Muse vừa được chỉnh sửa. Đã giữ nguyên nội dung và dừng gửi.' };
+      }
+      // Long prompts may be collapsed at either end by Muse. Both references
+      // identify the same submission. Never use prompt similarity on resume.
+      const tail = kind && prompt.length > 900 ? '\n\nTracking only ' + marker : '';
+      const text = resumeSupported ? `${marker} Do not include this tracking reference in the output.\n\n${prompt}${tail}` : prompt;
       fill(target, text);
-      const send = await waitFor(sendButton, Math.min(deadline, Date.now() + 10000));
+      const send = resumeSupported ? await stableInput(() => {
+        const root = composerRoot(editor());
+        if (!root || [...root.querySelectorAll('[role="progressbar"], [aria-busy="true"]')].some(visible)) return null;
+        return sendButton();
+      }, Math.min(deadline, Date.now() + 25000), files.length ? 1800 : 600)
+        : await waitFor(sendButton, Math.min(deadline, Date.now() + 10000));
       if (!send) throw new Error('Không tìm thấy nút gửi trong tab Muse.');
+      if (interactionCount !== initialInteraction) return { error: 'Đã dừng gửi vì tab Muse đang được thao tác.' };
       if (resumeSupported) {
+        if (!hasStudioMarker(editor(), id)) {
+          return { error: 'Ô Muse chưa nhận mã yêu cầu. Chưa gửi, đã giữ bản nháp.' };
+        }
         const result = await sendWithRetry({ type: 'begin', job: { id, tab, thread: location.href } }, 45000);
         if (!result?.ok) return { error: result?.error || 'Chưa thể xác nhận kết nối để gửi yêu cầu.', recoverTab: true };
-        if (!send.isConnected || send.disabled || generating() || approvalPending()) {
+        if (interactionCount !== initialInteraction) return { error: 'Đã giữ bản nháp vì tab Muse đang được thao tác.' };
+        if (!send.isConnected || send.disabled || generating() || connectionBlocked() || approvalPending() || !hasStudioMarker(editor(), id)) {
           return { error: 'Ô chat thay đổi trước khi gửi. Chưa thể xác nhận lượt render.', recoverTab: true };
         }
       }
@@ -538,29 +670,32 @@
     }
     let lastHistoryScroll = 0;
     const lookupStarted = Date.now();
+    const windowMs = resumeSupported ? Math.min(60000, Math.max(20000, lookupMs || 60000)) : 14000;
     const sent = await waitFor(
       () => {
         if (!scoped) return all(USER).length > previousUsers.size
           || all(ASSISTANT).length > previousAnswers.length || visible(document.querySelector(STOP));
         const found = findUserTurn();
-        if (!found && resumeThread && Date.now() - lastHistoryScroll > 3000) {
+        if (!found && resumeSupported && interactionCount === initialInteraction && Date.now() - lastHistoryScroll > 3000) {
           lastHistoryScroll = Date.now();
           const turns = all(USER);
           // Wait for hydration at the newest message before looking further back.
-          const latest = Date.now() - lookupStarted < 9000;
-          turns.at(latest ? -1 : 0)?.scrollIntoView?.({ block: latest ? 'end' : 'start' });
+          const elapsed = Date.now() - lookupStarted;
+          historyStep(turns, elapsed, windowMs, resumeThread);
           liveStage = 'Tìm mã lượt Muse (' + turns.length + ' lượt hiển thị, '
             + Math.floor((Date.now() - lookupStarted) / 1000) + 's)';
         }
         return found;
       },
-      Math.min(deadline, Date.now() + (resumeSupported ? 60000 : 14000)),
+      Math.min(deadline, lookupStarted + windowMs),
     );
     if (!sent) {
       // Muse may have accepted the send even when the confirmation never reached this tab.
       if (approvalPending()) return { needsApproval: true };
       return { error: 'Muse chưa xác nhận đã gửi yêu cầu. Kiểm tra lượt chat trước khi dựng lại.', observeAgain: resumeSupported,
         markerMissing: !!resumeThread && all(USER).length > 0 && !generating(),
+        emptyDraft: !!resumeThread && !main && /^\/thread\/new\/?$/.test(location.pathname)
+          && !all(USER).length && !generating() && !booting() && !loginRequired() && !!editor(),
         recoverTab: !generating() };
     }
 
@@ -583,7 +718,7 @@
         await wakeSelf();
       }
       if (main && !resumeThread && location.pathname !== '/') throw new Error('Tab Muse đã rời chat chính trong lúc xử lý.');
-      if (scoped && !activeSent?.isConnected) {
+      if (scoped && (!activeSent?.isConnected || (resumeSupported && !matchesPrompt(activeSent)))) {
         const remounted = findUserTurn();
         if (remounted) {
           activeSent = remounted;
@@ -779,19 +914,36 @@
   async function poll(activeId) {
     const needsApproval = approvalPending();
     const awaitingLogin = !activeId && loginRequired();
-    const draft = !activeId && hasDraft(editor());
+    const field = editor();
+    const draft = !activeId && hasDraft(field);
     const blocked = !activeId && (needsApproval || generating() || awaitingLogin || draft);
+    const usable = activeId ? !!field : readyToLease(blocked ? null : field, Date.now());
     const availability = awaitingLogin ? 'login_required' : needsApproval ? 'approval_required'
-      : draft ? 'draft' : blocked ? 'busy_page' : booting() ? 'booting' : composerAvailable() ? 'ready' : 'composer_missing';
-    const input = !activeId && availability === 'ready' && editor();
+      : draft ? 'draft' : blocked ? 'busy_page' : booting() || (!usable && stableEditor) ? 'booting'
+        : usable ? 'ready' : 'composer_missing';
+    const input = !activeId && availability === 'ready' && field;
     const composer = input && composerRoot(input);
     const canUpdate = !!composer && !document.hasFocus() && !(input.value ?? input.textContent ?? '').trim()
       && !composer.querySelector('[data-testid*="attachment"], input[type="file"]:focus')
       && !composer.querySelector('input[type="file"]')?.files?.length;
+    const safeToWake = availability === 'composer_missing' && !activeId && !blocked
+      && !document.hasFocus() && document.readyState === 'complete'
+      && !document.querySelector('input[type="password"],dialog[open],[role="dialog"],[data-testid^="hatch-composer-attachment-"]')
+      && !all('input:not([type="hidden"]),textarea,[contenteditable="true"],[role="textbox"]')
+        .some(field => field.files?.length || (field.value ?? field.textContent ?? '').trim());
+    if (safeToWake && Date.now() - lastActivation > 30000 && !hydratedComposer(field)) {
+      const surface = composerPlaceholder();
+      if (surface && !surface.closest('button,a,form[action]') && !surface.value
+          && !surface.isContentEditable && !surface.querySelector('button,a')) {
+        lastActivation = Date.now();
+        surface.focus({preventScroll:true});
+        surface.click();
+      }
+    }
     return chrome.runtime.sendMessage({
       type: 'poll', tab, ready: !blocked && availability === 'ready', protocol: 2, mainChat: true,
       needsApproval, blocked, availability, resumeCapable: true, activeId, activeThread, turnEvidence,
-      stage: liveStage, canUpdate,
+      stage: liveStage, canUpdate, safeToWake,
       refreshBeforeSend: canUpdate && Date.now() - lastWorkAt >= 90000,
     })
       .catch(() => null);
@@ -814,10 +966,11 @@
         continue;
       }
       if (command.resumeThread) {
-        const target = new URL(command.resumeThread);
-        if (target.origin !== location.origin) return;
-        if (target.href !== location.origin + location.pathname + location.search) {
-          location.replace(target.href);
+        let target;
+        try { target = resumeDestination(command, location); }
+        catch { await delay(4000); continue; }
+        if (target) {
+          location.replace(target);
           return;
         }
       }

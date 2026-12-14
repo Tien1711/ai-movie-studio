@@ -2,14 +2,60 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
-import { createGateway } from './muse_browser_gateway.mjs';
+import { createGateway, estimateMediaTime } from './muse_browser_gateway.mjs';
 import { ChromeProfiles } from './chrome_profiles.mjs';
 import { missingWorkers } from './muse_worker_profiles.mjs';
-import { recoveryNeeded } from './muse_pool_watch.mjs';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { recoveryNeeded, recoveryGuard, listenerMissing, launchService, launchIfMissing } from './muse_pool_watch.mjs';
+import { BrowserMediaFiles, MEDIA_TTL } from './browser_media_files.mjs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+
+test('profile status distinguishes heartbeat, failed delivery and stale evidence', () => {
+  const source=readFileSync(new URL('../static/js/app.js',import.meta.url),'utf8');
+  const check=runInNewContext('('+source.slice(source.indexOf('function museDeliveryState('),
+    source.indexOf('function displayMuseChromeProfiles('))+')');
+  const p={ready:true,extension_version:'1.5.35'};
+  assert.match(check(p),/Chưa xác minh/);
+  p.last_delivery={video:{ok:false}};
+  assert.match(check(p),/lỗi/);
+  p.last_delivery.video={ok:true,version:'1.5.35',finished_ms:1};
+  assert.equal(check(p,2),'');
+  assert.match(check(p,3600002),/Chưa xác minh/);
+  p.last_delivery.vision={ok:false};
+  assert.match(check(p,2),/kiểm tra hình/);
+});
+
+test('two supervisors do not start a duplicate gateway', async () => {
+  let starts = 0;
+  const port = 21000 + process.pid % 12000;
+  const reserve = () => launchIfMissing(port, () => starts++, async () => starts === 0);
+  await Promise.all([reserve(), reserve()]);
+  assert.equal(starts,1);
+});
+
+test('media leases learn dispatch time by kind, respect affinity and rotate idle workers', () => {
+  const now = Date.now();
+  const jobs = [9000, 9000, 3000, 3000].map((ms, i) => ({
+    kind: 'video', profileId: i < 2 ? 'a' : 'b', dispatchedAt: now - ms,
+    finished: now, queuedAt: now - 60000, status: 'completed'
+  }));
+  const scores = estimateMediaTime(jobs, 'video', now);
+  assert.equal(scores.get('a'), 9000);
+  assert.equal(estimateMediaTime(jobs, 'image').size, 0);
+  assert.equal(estimateMediaTime(jobs, 'video', now + 3600001).size, 0);
+  const pool = new ChromeProfiles();
+  pool.readyProfiles = () => [{id: 'a'}, {id: 'b'}];
+  pool.profileDriver = id => ({id});
+  for (const id of ['a', 'b']) pool.lastUsed.set(id, now - 1000);
+  assert.equal(pool.acquire(null, new Set(), scores).id, 'b');
+  assert.equal(pool.acquire(null, new Set(['b']), scores).id, 'a');
+  pool.affinity.set('film', 'a');
+  assert.equal(pool.acquire('film', new Set(), scores).id, 'a');
+  pool.lastUsed.set('a', now - 301000);
+  assert.equal(pool.acquire(null, new Set(), scores).id, 'a');
+});
 
 class FakeBrowser {
   ready = true;
@@ -334,6 +380,20 @@ test('inline video and WebP are received in chunks and served privately', async 
       const body = await request(image.url);
       assert.equal(body.headers.get('content-type'), 'image/webp');
       assert.deepEqual(Buffer.from(await body.arrayBuffer()), webp);
+      const expired = new Date(Date.now() - MEDIA_TTL - 2000);
+      utimesSync(join(dir, image.url.split('/').at(-1)), expired, expired);
+      const unavailable = await (await request('/v1/images/tasks/' + picture.id)).json();
+      assert.equal(unavailable.status, 'failed');
+      assert.equal(unavailable.error_code, 'media_unavailable');
+      assert.equal(unavailable.url, undefined);
+      const cached = join(dir, done.video_url.split('/').at(-1));
+      rmSync(cached);
+      assert.equal((await (await request('/v1/videos/' + video.id)).json()).status,'completed');
+      rmSync(cached+'.hold');
+      rmSync(cached);
+      const gone = await (await request('/v1/videos/' + video.id)).json();
+      assert.equal(gone.status, 'failed');
+      assert.equal(gone.video_url, undefined);
     }, { profiles: new ChromeProfiles(undefined, dir) });
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -569,12 +629,195 @@ test('restart retains queued id and payload, never resubmits dispatched jobs', a
   }, {profiles,openWorkers:()=>{},wakeWaitMs:1500});
 });
 
+test('four returning profiles drain the backlog before the first busy profile completes', async () => {
+  const profiles = new ChromeProfiles();
+  await withGateway(new FakeBrowser(), async (request, base) => {
+    const {accounts,call,finish} = await pairProfiles(request,base,5);
+    const tick = async (a,ready=true) => (await (await call('/extension/poll','POST',{
+      tab:a.tab,ready,protocol:2,resumeCapable:true,extensionVersion:'1.5.32',
+    },a.token)).json()).command;
+    for (const a of accounts.slice(1)) await tick(a,false);
+    const jobs = [];
+    for (let i=0;i<5;i++) jobs.push(await (await request('/v1/videos',{prompt:'Shot '+i})).json());
+    const commands = [await tick(accounts[0])];
+    assert.equal(profiles.pending.size,1);
+    for (const a of accounts.slice(1)) {
+      await tick(a);
+      commands.push(await tick(a));
+      assert.equal(await tick(a),null);
+    }
+    assert.equal(profiles.pending.size,5);
+    assert.deepEqual(new Set(commands.map(c=>c.id)),new Set(jobs.map(j=>j.id)));
+    await Promise.all(commands.map((c,i)=>finish(accounts[i],c,'https://muse.ai/files/test/'+i+'.mp4')));
+    for (const j of jobs) assert.equal((await waitTask(request,'/v1/videos/'+j.id)).status,'completed');
+    const stats = await (await request('/admin/chrome-profiles')).json();
+    assert.equal(stats.queued,0);
+    assert.ok(stats.profiles.every(p=>p.media_stats.completed===1 && p.media_stats.failed===0));
+    assert.ok(stats.profiles.every(p=>p.last_delivery.video.ok && p.last_delivery.video.finished_ms > 0));
+  },{profiles});
+});
+
+test('a missing cached MP4 is collected from its original turn only, without another send', async t => {
+  const dir = mkdtempSync(join(tmpdir(),'studio-collect-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const profiles=new ChromeProfiles(join(dir,'profiles.json'),dir);
+  await withGateway(new FakeBrowser(),async (request,base)=>{
+    const {accounts:[a],call}=await pairProfiles(request,base,1);
+    const send=async (path,data)=>(await call('/extension/'+path,'POST',{...data,tab:a.tab},a.token)).json();
+    const tick=async()=> (await send('poll',{ready:true,protocol:2,resumeCapable:true,extensionVersion:'1.5.32'})).command;
+    const {id}=await (await request('/v1/videos',{prompt:'First send only'})).json();
+    assert.equal((await tick()).id,id);
+    const thread='https://muse.ai/chat/qa';
+    await send('begin',{id,thread});
+    const blob=Buffer.alloc(400);
+    blob.write('ftyp',4);
+    const upload=async()=>{
+      await send('media-chunk',{id,offset:0,data:blob.toString('base64')});
+      await send('result',{id,mediaUploaded:true});
+      const state=await waitTask(request,'/v1/videos/'+id);
+      assert.equal(state.status,'completed');
+      const local=join(dir,state.url.split('/').at(-1));
+      rmSync(local);
+      const restored=await (await request('/v1/videos/'+id)).json();
+      assert.equal(restored.status,'completed');
+      assert.deepEqual(readFileSync(local),blob);
+      assert.equal(await tick(),null);
+      rmSync(local+'.hold');
+      rmSync(local);
+    };
+    await upload();
+    const current=async()=> (await request('/v1/videos/'+id)).json();
+    profiles.missingTurnUntil.set(a.id,Date.now()+30000);
+    const waiting=await current();
+    assert.equal(waiting.status,'in_progress');
+    assert.equal(waiting.url,undefined);
+    assert.match(waiting.message,/đúng profile/);
+    profiles.missingTurnUntil.delete(a.id);
+    assert.equal((await current()).status,'in_progress');
+    const observation=await tick();
+    assert.equal(observation.id,id);
+    assert.equal(observation.resumeThread,thread);
+    assert.equal(observation.prompt,'');
+    assert.equal(observation.files,undefined);
+    await upload();
+    assert.equal((await current()).error_code,'media_unavailable');
+    assert.equal(await tick(),null);
+  },{profiles});
+});
+
+test('a damaged task journal recovers the exact submission id from the mirror', async t => {
+  const dir = mkdtempSync(join(tmpdir(),'studio-mirror-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const file = join(dir,'profiles.json'), journal = join(dir,'browser-submissions.json');
+  const post = {method:'POST',headers:{Authorization:'Bearer fixture-key','Idempotency-Key':'f'.repeat(32)},
+    body:JSON.stringify({prompt:'Original'})};
+  let id;
+  await withGateway(new FakeBrowser(),async(request,base)=>{
+    const {accounts,nextCommand,finish}=await pairProfiles(request,base);
+    ({id}=await (await fetch(base+'/v1/videos',post)).json());
+    await finish(accounts[0],await nextCommand(accounts[0]),'https://muse.ai/files/test/one.mp4');
+    await waitTask(request,'/v1/videos/'+id);
+  },{profiles:new ChromeProfiles(file)});
+  for (const broken of ['[{', '{}', '[null]', '[{"id":"bad"}]']) {
+    writeFileSync(journal,broken);
+    const profiles=new ChromeProfiles(file);
+    await withGateway(new FakeBrowser(),async(request,base)=>{
+      assert.equal((await (await fetch(base+'/v1/videos',post)).json()).id,id);
+      assert.equal((await (await request('/v1/videos/'+id)).json()).status,'completed');
+      assert.equal(profiles.pending.size,0);
+    },{profiles});
+  }
+  assert.equal(readdirSync(dir).filter(name=>name.includes('.corrupt-')).length,4);
+  writeFileSync(journal,'[');
+  writeFileSync(journal+'.bak','null');
+  await withGateway(new FakeBrowser(),async request=>{
+    assert.equal((await request('/v1/videos/'+id)).status,404);
+  },{profiles:new ChromeProfiles(file)});
+  assert.equal(readdirSync(dir).filter(name=>name.includes('.corrupt-')).length,6);
+});
+
+test('media cache prefers delivered clips and never evicts an active reader', async t => {
+  const dir = mkdtempSync(join(tmpdir(),'studio-cache-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const cache = new BrowserMediaFiles(dir,200);
+  const [pending,downloaded,active,latest] = Array.from({length:4},()=>randomUUID()+'.mp4');
+  for(const name of [pending,downloaded,active,latest]) writeFileSync(join(dir,name),Buffer.alloc(100));
+  cache.delivered.add(downloaded);
+  cache.readers.set(active,1);
+  await cache.prune(latest);
+  assert.equal(cache.lookup(downloaded),null);
+  assert.ok(cache.lookup(active) && cache.lookup(pending) && cache.lookup(latest));
+});
+
+test('orphan reserve expires, is not directly readable and cannot bypass size limits', async t => {
+  const dir=mkdtempSync(join(tmpdir(),'studio-reserve-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const cache=new BrowserMediaFiles(dir,120);
+  const old=randomUUID()+'.mp4',current=randomUUID()+'.mp4';
+  writeFileSync(join(dir,old+'.hold'),Buffer.alloc(100));
+  assert.equal(cache.lookup(old+'.hold'),null);
+  const expired = new Date(Date.now()-MEDIA_TTL-2000);
+  utimesSync(join(dir,old+'.hold'),expired,expired);
+  assert.equal(cache.lookup(old),null);
+  await cache.prune(current);
+  assert.equal(readdirSync(dir).length,0);
+  writeFileSync(join(dir,old+'.hold'),Buffer.alloc(100));
+  writeFileSync(join(dir,current),Buffer.alloc(100));
+  await cache.prune(current);
+  assert.deepEqual(readdirSync(dir),[current]);
+});
+
+test('supervision requires repeated refusals and backs off between failed starts', async () => {
+  let missing=true, starts=0;
+  const check=recoveryGuard(()=>starts++,async()=>missing);
+  for (const now of [0,5000]) await check(8001,now);
+  missing=false;
+  await check(8001,10000);
+  missing=true;
+  await check(8001,15000);
+  assert.equal(starts,0);
+  for(const now of [20000,25000,30000,35000,40000]) await check(8001,now);
+  assert.equal(starts,1);
+  await check(8001,55000);
+  assert.equal(starts,2);
+});
+
+test('watcher relaunches a real stopped loopback service without touching Chrome', async t => {
+  const dir=mkdtempSync(join(tmpdir(),'studio-watch-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const entry=join(dir,'fixture.cjs');
+  writeFileSync(entry,`const http=require('http');
+    const s=http.createServer((req,res)=>{res.setHeader('Connection','close');res.end('ok');s.close();});
+    s.listen(Number(process.argv[2]),'127.0.0.1',()=>require('fs').writeFileSync('port',String(s.address().port)));
+    setTimeout(()=>s.close(),10000).unref();`);
+  const launch=port=>launchService(process.execPath,[entry,String(port)],dir,join(dir,'test.log'));
+  let child=launch(0), port, exited=once(child,'exit');
+  for(let i=0;i<150&&!port;i++) {
+    await new Promise(resolve=>setTimeout(resolve,20));
+    try {port=Number(readFileSync(join(dir,'port'),'utf8'));} catch {}
+  }
+  assert.ok(port);
+  assert.equal(await listenerMissing(port),false);
+  const get=async()=>assert.equal(await (await fetch('http://127.0.0.1:'+port)).text(),'ok');
+  await get();
+  await exited;
+  const check=recoveryGuard(()=>{child=launch(port);exited=once(child,'exit');});
+  for(let i=0;i<3;i++) await check(port);
+  for(let i=0;i<150 && await listenerMissing(port);i++) await new Promise(resolve=>setTimeout(resolve,20));
+  await get();
+  await exited;
+});
+
 test('only Muse work should wake offline profiles', () => {
   const pool = {pool:true,profiles:[{online:false}]};
   for (const action of ['compose','speech','narrated','emphasis','export']) {
     assert.equal(recoveryNeeded(pool, [{status:'running',guided:true,operation:{action}}]),false);
   }
   assert.equal(recoveryNeeded(pool,[{status:'running',guided:true,operation:{action:'image'}}]),true);
+  const production = options => recoveryNeeded(pool, [{status:'running',guided:true,operation:{action:'production',options}}]);
+  assert.equal(production({mode:'produce'}),true);
+  assert.equal(production({mode:'audit',motion_check:true}),true);
+  assert.equal(production({mode:'audit',motion_check:false}),false);
 });
 
 test('hung online profiles receive wake_reload on request and recover without 503', async () => {
@@ -710,6 +953,43 @@ test('async submit queues when all online profiles are hung and runs once a tab 
   }, { profiles, wakeWaitMs: 3000 });
 });
 
+test('a single continuously responsive page stays open, but a stale heartbeat needs refresh', async () => {
+  const profiles = new ChromeProfiles();
+  const { id } = profiles.pair({ code: profiles.issueCode().code, name: 'Worker' });
+  const poll = { tab: randomUUID(), ready: true, protocol: 2, mainChat: true, availability: 'ready',
+    resumeCapable: true, refreshBeforeSend: true, blocked: false, museTabs: 1 };
+  profiles.poll(id, poll);
+  profiles.online.get(id).steadySince -= 21000;
+  const done = profiles.profileDriver(id).run('Once', [], 3000);
+  const { command } = profiles.poll(id, poll);
+  assert.equal(command.prompt,'Once');
+  await profiles.finish(id, {id:command.id, tab:poll.tab, reply:'OK'});
+  await done;
+  profiles.online.get(id).seen -= 16000;
+  profiles.poll(id,poll);
+  const next = profiles.profileDriver(id).run('Next', [], 3000);
+  assert.equal(profiles.poll(id,poll).recover,'wake_reload');
+  const fresh = {...poll, tab:randomUUID(), refreshBeforeSend:false};
+  const result = profiles.poll(id,fresh);
+  await profiles.finish(id,{id:result.command.id,tab:fresh.tab,reply:'OK'});
+  await next;
+  profiles.close();
+});
+
+test('an idle missing composer gets a longer hydration window after a same-tab repair', () => {
+  const profiles = new ChromeProfiles();
+  const { id } = profiles.pair({ code: profiles.issueCode().code, name: 'Worker' });
+  const poll = {tab:randomUUID(), ready:false, protocol:2, availability:'composer_missing', blocked:false};
+  profiles.poll(id,poll);
+  profiles.notReadySince.set(id,Date.now()-30000);
+  assert.equal(profiles.poll(id,poll).recover,'wake_reload');
+  profiles.lastRecoverSent.set(id,Date.now()-27000);
+  assert.equal(profiles.poll(id,{...poll,tab:randomUUID()}).recover,undefined);
+  profiles.lastRecoverSent.set(id,Date.now()-80000);
+  assert.equal(profiles.poll(id,poll).recover,'wake_reload');
+  profiles.close();
+});
+
 test('a cold idle composer refreshes on demand before leasing a new send exactly once', async () => {
   const profiles = new ChromeProfiles();
   const { id } = profiles.pair({ code: profiles.issueCode().code, name: 'Worker' });
@@ -727,6 +1007,118 @@ test('a cold idle composer refreshes on demand before leasing a new send exactly
   assert.deepEqual(profiles.poll(id, {...fresh, activeId: command.id, refreshBeforeSend: true}), {command: null});
   await profiles.finish(id, {id: command.id, tab: fresh.tab, reply: 'Done'});
   assert.equal((await complete).reply, 'Done');
+  profiles.close();
+});
+
+test('a restored reply can be examined once without a composer, never send or probe a protected tab', async () => {
+  const profiles=new ChromeProfiles();
+  const {id}=profiles.pair({code:profiles.issueCode().code,name:'A'});
+  profiles.pair({code:profiles.issueCode().code,name:'B'});
+  profiles.selectPool(true);
+  const tab=randomUUID(), thread='https://muse.ai/';
+  const empty={tab,ready:false,blocked:false,protocol:2,mainChat:true,resumeCapable:true,
+    extensionVersion:'1.5.36',availability:'composer_missing'};
+  const p=profiles.profileDriver(id).run('not for replay',[],120000,'video',{thread,replySeen:true});
+  const poll=extra=>profiles.poll(id,{...empty,...extra}).command;
+  assert.equal(poll(),null);
+  profiles.online.get(id).missingSince-=14000;
+  assert.equal(profiles.claimComposerRecovery(id),true);
+  assert.equal(poll(),null);
+  for (const extra of [{blocked:true},{needsApproval:true},{availability:'draft'},{availability:'login_required'}]) {
+    profiles.online.get(id).missingSince=Date.now()-35000;
+    assert.equal(poll(extra),null);
+  }
+  poll();
+  profiles.online.get(id).missingSince-=35000;
+  const job=profiles.pending.get(id);
+  job.replySeen=false;
+  assert.equal(poll(),null);
+  job.replySeen=true;
+  const read=poll();
+  assert.equal(read.resumeThread,thread);
+  assert.equal(read.prompt,'');
+  assert.equal(read.files,undefined);
+  await profiles.finish(id,{id:read.id,tab,observeAgain:true});
+  poll();
+  profiles.online.get(id).missingSince-=35000;
+  assert.equal(poll(),null);
+  const replacement=randomUUID();
+  assert.equal(poll({tab:replacement,ready:true,availability:'ready'}).id,read.id);
+  await profiles.finish(id,{id:read.id,tab:replacement,media:['https://muse.ai/files/returned.mp4']});
+  await p;
+  profiles.close();
+});
+
+test('a missing composer cannot starve a bounded history scan or resend a video', async () => {
+  const profiles = new ChromeProfiles();
+  const {id} = profiles.pair({code:profiles.issueCode().code,name:'A'});
+  profiles.pair({code:profiles.issueCode().code,name:'B'});
+  profiles.selectPool(true);
+  profiles.selectChatMode('main');
+  const tab=randomUUID(), thread='https://muse.ai/';
+  const base={tab,ready:true,blocked:false,protocol:2,mainChat:true,resumeCapable:true,extensionVersion:'1.5.39'};
+  profiles.poll(id,base);
+  const done=profiles.profileDriver(id).run('do not replay',[],180000,'video',{thread});
+  const {command}=profiles.poll(id,base);
+  const missing={...base,ready:false,availability:'composer_missing'};
+  await profiles.finish(id,{id:command.id,tab,observeAgain:true,markerMissing:true});
+  assert.equal(profiles.poll(id,missing).command,null);
+  profiles.online.get(id).missingSince-=14000;
+  assert.equal(profiles.claimComposerRecovery(id),true);
+  const job=profiles.pending.get(id);
+  job.repairRequestedAt-=26000;
+  assert.deepEqual(profiles.poll(id,{watchdog:true}),{command:null,hold:true});
+  profiles.online.get(id).missingSince-=21000;
+  const read=profiles.poll(id,missing).command;
+  assert.equal(read.id,command.id);
+  assert.equal(read.resumeThread,thread);
+  assert.equal(read.prompt,'');
+  assert.equal(read.files,undefined);
+  await profiles.finish(id,{id:read.id,tab,observeAgain:true});
+  profiles.poll(id,missing);
+  profiles.online.get(id).missingSince-=35000;
+  assert.equal(profiles.poll(id,missing).command,null);
+  const result=profiles.poll(id,base).command;
+  await profiles.finish(id,{id:result.id,tab,media:['https://muse.ai/files/result.mp4']});
+  await done;
+  profiles.close();
+});
+
+test('a frozen preview on a restored turn gets one read-only refresh and preserves its deadline', async () => {
+  const profiles = new ChromeProfiles();
+  const {id}=profiles.pair({code:profiles.issueCode().code,name:'one'});
+  const thread='https://muse.ai/', tab=randomUUID(), deadlineAt=Date.now()+180000;
+  const ready={tab,ready:true,protocol:2,mainChat:true,resumeCapable:true,extensionVersion:'1.5.36'};
+  profiles.poll(id,ready);
+  const pending=profiles.profileDriver(id).run('',[],180000,'video',{thread,deadlineAt,replySeen:true});
+  const {command}=profiles.poll(id,ready);
+  const job=profiles.pending.get(id);
+  const active={...ready,activeThread:thread,activeId:command.id,turnEvidence:'reply',
+    stage:'Đang kiểm tra kết quả video (thẻ=video, nguồn=0, player=0, iframe=0, link=0, wrap=wrapper/ready/poster, v=shown/out/src/0/0/NaN)'};
+  for (const guarded of [{needsApproval:true},{stage:'Muse đang tạo video'},{activeThread:undefined}]) {
+    profiles.poll(id,active);
+    job.posterSince-=61000;
+    assert.equal(profiles.poll(id,{...active,...guarded}).recover,undefined);
+  }
+  profiles.poll(id,active);
+  job.posterSince-=61000;
+  job.mediaSize=123;
+  assert.equal(profiles.poll(id,active).recover,undefined);
+  job.mediaSize=0;
+  profiles.poll(id,active);
+  job.posterSince-=61000;
+  assert.equal(profiles.poll(id,active).recover,'wake_reload');
+  const replacement=randomUUID();
+  const read=profiles.poll(id,{...ready,tab:replacement}).command;
+  assert.equal(read.id,command.id);
+  assert.equal(read.resumeThread,thread);
+  assert.equal(read.prompt,'');
+  assert.equal(job.deadlineAt,deadlineAt);
+  profiles.lastRecoverSent.clear();
+  job.posterSince-=62000;
+  assert.equal(profiles.poll(id,{...active,tab:replacement}).recover,undefined);
+  await profiles.finish(id,{id:read.id,tab:replacement,media:['https://muse.ai/files/final.mp4']});
+  await pending;
   profiles.close();
 });
 
@@ -780,6 +1172,21 @@ test('recovery opens only paired offline workers while production is active', ()
   pool.profiles[0].online = true;
   assert.equal(recoveryNeeded(pool, []), false);
   assert.deepEqual(missingWorkers(cache, pool.profiles, true), []);
+});
+
+test('closed idle workers stop taking leases before expiring, then recover on fresh heartbeat', () => {
+  const profiles = new ChromeProfiles();
+  const {id} = profiles.pair({code:profiles.issueCode().code,name:'A'});
+  const poll = () => profiles.poll(id,{tab:randomUUID(),ready:true,protocol:2,mainChat:true});
+  poll();
+  profiles.online.get(id).seen -= 17000;
+  assert.equal(profiles.readiness(id).online,true);
+  assert.equal(profiles.readiness(id).ready,false);
+  assert.equal(profiles.acquire(null,new Set()),null);
+  profiles.online.get(id).seen -= 31000;
+  assert.equal(profiles.readiness(id).online,false);
+  poll();
+  assert.equal(profiles.readiness(id).ready,true);
 });
 
 test('worker launcher uses the current five Chrome names and skips online or ambiguous profiles', () => {
@@ -880,6 +1287,96 @@ test('paired extension hands off a live unready tab to a usable tab in the same 
   assert.equal(session.unreadySince, null);
 });
 
+test('open button, startup and watchdog reuse a single tab and never duplicate a pending navigation', async () => {
+  const source=readFileSync(new URL('../chrome-muse-profile/background.js',import.meta.url),'utf8');
+  const event={addListener(){}}, url='https://muse.ai/';
+  let created=0, broken=false, tabs=[], session={};
+  const ctx={AbortSignal, chrome:{
+    storage:{local:{setAccessLevel:async()=>{},get:async()=>({link:{}})},
+      session:{get:async()=>({...session}),set:async fields=>Object.assign(session,fields)}},
+    tabs:{get:async id=>tabs.find(t=>t.id===id),update:async()=>{},onRemoved:event,
+      query:async spec=>{if(broken) throw Error('query failed');return spec.url?tabs.filter(t=>t.url===url):tabs;},
+      create:async()=>{created++;const t={id:created,url,status:'loading'};tabs.push(t);return t;}},
+    windows:{get:async()=>null},alarms:{get:async()=>({}),onAlarm:event},
+    runtime:{onMessage:event,onInstalled:event,onStartup:event}
+  }};
+  runInNewContext(source+';globalThis.one=singleMuseTab;globalThis.open=openMuse;globalThis.tick=watchdogTick',ctx);
+  await Promise.all([ctx.tick(),ctx.open(),ctx.open(),ctx.one()]);
+  assert.equal(created,1);
+  session={museTabId:99};
+  await ctx.open();
+  assert.equal(session.museTabId,1);
+  tabs=[{id:2,pendingUrl:url}];
+  assert.equal((await ctx.one()).id,2);
+  broken=true;
+  await assert.rejects(ctx.one(),/query failed/);
+  assert.equal(created,1);
+});
+
+test('duplicate cleanup retains drafts, active work, pinned tabs, side chats and protected tabs',async()=>{
+  const source=readFileSync(new URL('../chrome-muse-profile/background.js',import.meta.url),'utf8');
+  const event={addListener(){}},url='https://muse.ai/',removed=[];
+  const tabs=[{active:true},{},{draft:true},{pinned:true},{url:url+'thread/22'},{},{},{audible:true},
+    {active:true},{status:'loading'},{fail:true},{activeAtClose:true}].map((v,id)=>({id:id+1,url,status:'complete',...v}));
+  const session={museTabId:1,leasedTabId:6,protectedTabId:7};
+  const ctx={chrome:{
+    storage:{local:{setAccessLevel:async()=>{}},session:{get:async()=>({...session})}},
+    tabs:{get:async id=>tabs[id-1],onRemoved:event,query:async()=>tabs.filter(t=>!removed.includes(t.id)),
+      remove:async id=>removed.push(id)},
+    scripting:{executeScript:async({target})=>{
+      const t=tabs[target.tabId-1]; if(t.fail) throw Error('navigation');
+      if(t.activeAtClose)t.active=true;
+      return [{result:!t.draft}];
+    }},
+    alarms:{get:async()=>({}),onAlarm:event},runtime:{onMessage:event,onInstalled:event,onStartup:event}
+  }};
+  runInNewContext(source+';globalThis.prune=pruneDuplicates;globalThis.safe=idleDuplicate',ctx);
+  await ctx.prune(tabs[0],tabs);
+  assert.deepEqual(removed,[2]);
+  ctx.location={href:url};
+  ctx.document={readyState:'complete',visibilityState:'hidden',hasFocus:()=>false,querySelector:()=>null,querySelectorAll:()=>[]};
+  assert.equal(ctx.safe(),true);
+  ctx.document.querySelectorAll=()=>[{value:'draft'}];
+  assert.equal(ctx.safe(),false);
+  ctx.document.querySelectorAll=()=>[{files:[{}]}];
+  assert.equal(ctx.safe(),false);
+  ctx.document.querySelectorAll=()=>[];
+  ctx.document.querySelector=()=>({});
+  assert.equal(ctx.safe(),false);
+});
+
+test('stalled worker briefly wakes its existing window, preserving protected work and focus',async () => {
+  const source=readFileSync(new URL('../chrome-muse-profile/background.js',import.meta.url),'utf8');
+  const event={addListener(){}}, calls=[];
+  const tab={id:7,windowId:2,active:true,url:'https://muse.ai/',status:'complete'};
+  const win={type:'normal',state:'normal',id:2,focused:false};
+  const session={museTabId:7,trackedAvailability:'composer_missing',unreadySince:Date.now()-12000};
+  let switchAway=false;
+  const ctx={setTimeout(fn){if(switchAway)win.focused=false;fn();},chrome:{
+    storage:{local:{setAccessLevel:async()=>{}},session:{get:async()=>({...session}),set:async v=>Object.assign(session,v)}},
+    tabs:{get:async()=>tab,onRemoved:event},
+    windows:{get:async()=>({...win}),getLastFocused:async()=>({id:9,focused:true}),
+      update:async(id,v)=>{calls.push([id,v.focused]);win.focused=id===win.id && v.focused;}},
+    alarms:{get:async()=>({}),onAlarm:event},runtime:{onMessage:event,onInstalled:event,onStartup:event}
+  }};
+  runInNewContext(source+';globalThis.wake=wakeStalledWindow',ctx);
+  for (const key of ['leasedTabId','protectedTabId']) {
+    session[key]=7;
+    assert.equal(await ctx.wake(7),false);
+    delete session[key];
+  }
+  tab.active=false;
+  assert.equal(await ctx.wake(7),false);
+  tab.active=true;
+  assert.deepEqual(await Promise.all([ctx.wake(7),ctx.wake(7)]),[true,false]);
+  assert.deepEqual(calls,[[2,true],[9,true]]);
+  assert.equal(await ctx.wake(7),false);
+  session.lastWindowWakeAt-=181000;
+  switchAway=true;
+  assert.equal(await ctx.wake(7),true);
+  assert.deepEqual(calls,[[2,true],[9,true],[2,true]]);
+});
+
 test('the extension reloads only for a newer local manifest and an idle profile', async () => {
   const source = readFileSync(new URL('../chrome-muse-profile/background.js', import.meta.url), 'utf8');
   const fakeEvent = { addListener() {} };
@@ -959,6 +1456,12 @@ test('two missing marker checks release an unconfirmed turn without resending', 
     assert.equal(result.status,'failed');
     assert.match(result.error,/hai lần/);
     assert.equal(poll(),null);
+    assert.equal(profiles.readiness(account.id).ready,false);
+    assert.equal(profiles.list().profiles[0].availability,'turn_missing');
+    const stats = await (await request('/admin/chrome-profiles')).json();
+    assert.equal(stats.profiles[0].last_delivery.video.ok, false);
+    profiles.missingTurnUntil.set(account.id,Date.now()-1);
+    assert.equal(profiles.readiness(account.id).ready,true);
   },{profiles});
 });
 
@@ -1170,6 +1673,18 @@ test('a video acknowledgement can sit idle for 12 seconds before Muse adds the f
   assert.equal(result.media[0], 'https://muse.ai/files/scene8.mp4');
 });
 
+test('collapsed turns and soft wraps preserve only the exact Studio marker', () => {
+  const source = readFileSync(new URL('../chrome-muse-profile/muse.js', import.meta.url), 'utf8');
+  const context = { crypto: { randomUUID }, document: {} };
+  runInNewContext(source.replace('  void loop();','  globalThis.check = hasStudioMarker;'),context);
+  const id = randomUUID();
+  const folded = { innerText: '...', textContent: '[Studio:\n'+id.slice(0,8)+'\u200b'+id.slice(8)+']' };
+  assert.equal(context.check(folded,id),true);
+  assert.equal(context.check(folded,id.slice(0,-1)),false);
+  assert.equal(context.check({value:'[Studio: '+id+']'},id),true);
+  assert.equal(context.check({innerText:'Some other text '+id},id),false);
+});
+
 test('restored tab reports absent marker only after history has loaded', async () => {
   for (const populated of [true, false]) {
     let now = 0;
@@ -1207,11 +1722,11 @@ test('a draft in the composer is kept intact', () => {
 function composerFixture(document) {
   const source = readFileSync(new URL('../chrome-muse-profile/muse.js', import.meta.url), 'utf8');
   const context = {
-    document, URL, location: { origin: 'https://muse.ai' }, crypto: { randomUUID },
+    document, navigator:{onLine:true}, URL, location: { origin: 'https://muse.ai' }, crypto: { randomUUID },
     setTimeout, clearTimeout,
   };
   runInNewContext(source.replace('  void loop();',
-    '  globalThis.composer = { editor, activateEditor, composerAvailable, sendButton, prepareVideoCard, attachmentVideoSource, sendUnconfirmed, shouldRefreshTurn, hasDraft };'), context);
+    '  globalThis.composer = { editor, activateEditor, composerAvailable, readyToLease, sendButton, prepareVideoCard, attachmentVideoSource, sendUnconfirmed, shouldRefreshTurn, hasDraft };'), context);
   return context.composer;
 }
 
@@ -1238,7 +1753,29 @@ test('only a send warning in the current message is relevant', () => {
   assert.equal(sendUnconfirmed({ innerText: 'Scene 1\nFailed to send.' }), true);
 });
 
-test('the visible Muse placeholder is ready and hydrates before text can be entered', async () => {
+test('a focusable Message box does not lease work while chat is still loading', () => {
+  let busy = false, controls = false;
+  const root = {closest:()=>null, querySelector:()=>controls ? {} : null, querySelectorAll:()=>[]};
+  const input = {closest:()=>root};
+  const message = {getClientRects:()=>[{}],matches:()=>busy,querySelectorAll:()=>[]};
+  const doc = {readyState:'complete',querySelectorAll:q=>q==='[data-message-item]'?[message]:[]};
+  const {readyToLease}=composerFixture(doc);
+  assert.equal(readyToLease(null,0),false);
+  assert.equal(readyToLease(input,5000),false);
+  controls=true;
+  assert.equal(readyToLease(input,5100),false);
+  assert.equal(readyToLease(input,7500),false);
+  busy=true;
+  assert.equal(readyToLease(input,8500),false);
+  busy=false;
+  assert.equal(readyToLease(input,10000),false);
+  assert.equal(readyToLease(input,12500),true);
+  assert.equal(readyToLease({...input},13000),false);
+  doc.readyState='loading';
+  assert.equal(readyToLease(input,18000),false);
+});
+
+test('the visible Muse placeholder can be activated but is not ready for a lease', async () => {
   let hydrated = false;
   const visible = () => [{}];
   const placeholder = {
@@ -1255,6 +1792,7 @@ test('the visible Muse placeholder is ready and hydrates before text can be ente
       ? (hydrated ? [] : [placeholder]) : (hydrated ? [editor] : []),
   });
   assert.equal(composer.editor(), null);
+  assert.equal(composer.readyToLease(composer.editor(),5000),false);
   assert.equal(composer.composerAvailable(), placeholder);
   assert.equal(await composer.activateEditor(Date.now() + 100), editor);
 });
@@ -1415,4 +1953,150 @@ test('the named animated-video control inside a Muse card receives the click', (
     click() { assert.fail('clicking the outer card misses the nested role=button handler'); } };
   prepareVideoCard(card, { scrolled: new WeakSet(), clicked: new WeakSet(), viewers: new WeakMap() });
   assert.equal(plays, 1);
+});
+
+test('new workers page through late history once without issuing a second Send', async () => {
+  for (const found of [true, false]) {
+    const profiles = new ChromeProfiles();
+    await withGateway(new FakeBrowser(), async (request, base) => {
+      const {accounts:[a]} = await pairProfiles(request,base,1);
+      const {id} = await (await request('/v1/videos',{prompt:'late marker'})).json();
+      const tab=a.tab, thread='https://muse.ai/chat/test';
+      const tick=()=>profiles.poll(a.id,{tab,ready:true,protocol:2,resumeCapable:true,extensionVersion:'1.5.34'}).command;
+      assert.equal(tick().id,id);
+      profiles.begin(a.id,{id,tab,thread});
+      await profiles.finish(a.id,{id,tab,observeAgain:true});
+      for (const ms of [30000,30000,45000]) {
+        const read=tick();
+        assert.equal(read.id,id);
+        assert.equal(read.resumeThread,thread);
+        assert.equal(read.lookupMs,ms);
+        assert.equal(read.files,undefined);
+        if(ms===45000) assert.equal(read.prompt,'');
+        if(ms===45000 && found) await profiles.finish(a.id,{id,tab,media:['https://muse.ai/files/example.mp4']});
+        else await profiles.finish(a.id,{id,tab,observeAgain:true,markerMissing:true});
+      }
+      const status=await waitTask(request,'/v1/videos/'+id);
+      assert.equal(status.status,found?'completed':'failed');
+      if(!found) assert.equal(status.error_code,'turn_unconfirmed');
+      assert.equal(tick(),null);
+    },{profiles});
+  }
+});
+
+test('a provisional side URL must not navigate away from the assigned conversation', () => {
+  const source=readFileSync(new URL('../chrome-muse-profile/muse.js',import.meta.url),'utf8');
+  const ctx={URL,crypto:{randomUUID},document:{}};
+  runInNewContext(source.replace('  void loop();','  globalThis.resume = resumeDestination;'),ctx);
+  const side={chatMode:'side',resumeThread:'https://muse.ai/thread/new'};
+  const here=new URL('https://muse.ai/thread/resolved-123?q=1');
+  assert.equal(ctx.resume(side,here),null);
+  assert.equal(ctx.resume({...side,resumeThread:'https://muse.ai/thread/other'},here),'https://muse.ai/thread/other');
+  assert.equal(ctx.resume({...side,chatMode:'main',resumeThread:'https://muse.ai/'},here),'https://muse.ai/');
+  assert.throws(()=>ctx.resume({...side,resumeThread:'https://example.com/thread/new'},here));
+});
+
+test('empty side draft releases the slot after bounded reads but leaves hydrated and active chats alone', async () => {
+  for (const situation of ['empty','legacy','loading','generating','assigned','reply']) {
+    const profiles = new ChromeProfiles();
+    await withGateway(new FakeBrowser(),async(request,base)=>{
+      const {accounts:[a]}=await pairProfiles(request,base,1);
+      const {id}=await (await request('/v1/videos',{prompt:'side draft'})).json();
+      const tab=a.tab, thread='https://muse.ai/thread/'+(situation==='assigned'?'123':'new');
+      const tick=(extra={})=>profiles.poll(a.id,{tab,ready:true,protocol:2,resumeCapable:true,extensionVersion:'1.5.35',...extra}).command;
+      assert.equal(tick().chatMode,'side');
+      profiles.begin(a.id,{id,tab,thread});
+      const missing={id,tab,observeAgain:true,recoverTab:situation!=='generating',
+        error:'Muse chưa xác nhận đã gửi yêu cầu.',...(['legacy','assigned'].includes(situation)?{}:{emptyDraft:situation!=='loading'})};
+      await profiles.finish(a.id,missing);
+      for(let i=0;i<3;i++) {
+        const command=tick();
+        assert.equal(command.resumeThread,thread);
+        assert.equal(command.files,undefined);
+        tick({activeId:id,stage:'Tìm mã lượt Muse (0 lượt hiển thị, 27s)',...(situation==='reply'?{turnEvidence:'reply'}:{})});
+        await profiles.finish(a.id,missing);
+      }
+      if(['empty','legacy'].includes(situation)) {
+        const result=await waitTask(request,'/v1/videos/'+id);
+        assert.equal(result.error_code,'turn_unconfirmed');
+        assert.equal(tick(),null);
+      } else {
+        assert.equal(tick().resumeThread,thread);
+        await profiles.finish(a.id,{id,tab,media:['https://muse.ai/files/demo.mp4']});
+        assert.equal((await waitTask(request,'/v1/videos/'+id)).status,'completed');
+      }
+    },{profiles});
+  }
+});
+
+test('virtual history lookup pages back with overlap and returns to newest', () => {
+  const source=readFileSync(new URL('../chrome-muse-profile/muse.js',import.meta.url),'utf8');
+  const steps=[];
+  const row={parentElement:{scrollHeight:8000,clientHeight:500,scrollBy:(x,y)=>steps.push(y)},scrollIntoView:()=>steps.push('latest')};
+  const context={crypto:{randomUUID},document:{querySelectorAll:()=>[row]}, getComputedStyle:()=>({overflowY:'auto'})};
+  runInNewContext(source.replace('  void loop();','  globalThis.step = historyStep;'),context);
+  for(const t of [1000,10000,26000]) context.step([row],t,30000,true);
+  assert.deepEqual(steps,['latest',-360,'latest']);
+});
+
+test('a freshly hydrated composer must remain stable and online before use', async () => {
+  let now=0;
+  const context={crypto:{randomUUID},location:new URL('https://muse.ai/'),
+    navigator:{onLine:true}, Date:{now:()=>now},setTimeout(fn,ms){now+=ms;fn();},
+    document:{visibilityState:'visible',querySelector:()=>null,querySelectorAll:()=>[]}};
+  const source=readFileSync(new URL('../chrome-muse-profile/muse.js',import.meta.url),'utf8');
+  runInNewContext(source.replace('  void loop();','  globalThis.stable = stableInput;'),context);
+  const old={}, fresh={};
+  assert.equal(await context.stable(()=>now<600?old:fresh,3000,1000),fresh);
+  assert.ok(now>=1600);
+  context.navigator.onLine=false;
+  assert.equal(await context.stable(()=>fresh,4000,500),null);
+  context.navigator.onLine=true;
+  const item={getClientRects:()=>[1],closest:()=>null,innerText:'Đang kết nối lại…'};
+  context.document.querySelectorAll=s=>s.includes('connection')?[item]:[];
+  assert.equal(await context.stable(()=>fresh,5200,500),null);
+});
+
+test('ten waves on five profiles: lost acknowledgements resume without duplicate sends', async () => {
+  const profiles=new ChromeProfiles();
+  await withGateway(new FakeBrowser(), async(request,base)=>{
+    const {accounts}=await pairProfiles(request,base,5);
+    const sends=new Set();
+    for(let wave=0;wave<10;wave++){
+      const submit=async key=>{
+        const reply=await fetch(base+'/v1/videos',{method:'POST',
+          headers:{Authorization:'Bearer fixture-key','Content-Type':'application/json','Idempotency-Key':key},
+          body:JSON.stringify({prompt:'Test '+key})});
+        assert.equal(reply.status,202);
+        return (await reply.json()).id;
+      };
+      const ids=await Promise.all(accounts.map(async()=>{
+        const key=randomUUID().replaceAll('-','');
+        const [a,b]=await Promise.all([submit(key),submit(key)]);
+        assert.equal(a,b);
+        return a;
+      }));
+      await Promise.all(accounts.map(async ({id,tab})=>{
+        const tick=()=>profiles.poll(id,{tab,ready:true,resumeCapable:true,extensionVersion:'1.5.35',protocol:2}).command;
+        const cmd=tick();
+        assert.ok(ids.includes(cmd.id));
+        assert.ok(!sends.has(cmd.id));
+        sends.add(cmd.id);
+        const thread='https://muse.ai/chat/'+cmd.id;
+        profiles.begin(id,{id:cmd.id,tab,thread});
+        await profiles.finish(id,{id:cmd.id,tab,observeAgain:true});
+        const read=tick();
+        assert.equal(read.resumeThread,thread);
+        assert.equal(read.id,cmd.id);
+        assert.equal(read.files,undefined);
+        await profiles.finish(id,{id:cmd.id,tab,media:['https://muse.ai/files/'+cmd.id+'.mp4']});
+      }));
+      for(const id of ids){
+        const done=await waitTask(request,'/v1/videos/'+id);
+        assert.equal(done.video_url,'https://muse.ai/files/'+id+'.mp4');
+      }
+      assert.equal((await (await request('/admin/accounts')).json()).stats.busy,0);
+    }
+    assert.equal(sends.size,50);
+  },{profiles});
 });

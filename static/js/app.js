@@ -292,6 +292,16 @@ async function museProfileRequest(path = '', options = {}) {
   return data;
 }
 
+function museDeliveryState(profile, now = Date.now()) {
+  const last = profile.last_delivery?.video;
+  const age = last ? now - last.finished_ms : NaN;
+  if (last?.ok === false) return 'Lượt video gần nhất lỗi';
+  if (profile.last_delivery?.vision?.ok === false) return 'Lượt kiểm tra hình gần nhất lỗi';
+  if (last?.ok !== true || !last.version || last.version !== profile.extension_version ||
+      !(age >= 0 && age <= 3600000)) return 'Chưa xác minh video trong 60 phút qua';
+  return '';
+}
+
 function displayMuseChromeProfiles(data) {
   museChromeProfiles = data;
   const select = document.getElementById('museChromeProfile');
@@ -301,6 +311,7 @@ function displayMuseChromeProfiles(data) {
   const mismatched = p => p.online && data.extension_target && p.extension_version !== data.extension_target;
   const unavailableLabels = {
     login_required: 'Cần đăng nhập Muse',
+    turn_missing: 'Tạm nghỉ 90 giây vì chưa xác nhận được lượt gửi Muse',
     approval_required: 'Chờ xác nhận trong Muse',
     busy_page: 'Tab Muse đang xử lý',
     draft: 'Đang giữ tin nhắn nháp',
@@ -314,7 +325,7 @@ function displayMuseChromeProfiles(data) {
   select.replaceChildren(new Option('Cửa sổ riêng của gateway', ''));
   for (const profile of data.profiles) {
     const state = profile.recovering ? 'Đang khôi phục tab'
-      : profile.busy ? 'Đang xử lý' : profile.ready ? 'Sẵn sàng' : unavailable(profile);
+      : profile.busy ? 'Đang xử lý' : profile.ready ? (museDeliveryState(profile) || 'Sẵn sàng') : unavailable(profile);
     select.add(new Option(profile.name + ' · ' + state, profile.id));
   }
   select.value = data.selected || '';
@@ -330,13 +341,18 @@ function displayMuseChromeProfiles(data) {
   if (listEl) {
     listEl.replaceChildren(...data.profiles.map(profile => {
       const chip = document.createElement('span');
-      chip.className = 'badge ' + (profile.busy || mismatched(profile) ? 'badge-warn' : profile.ready ? 'badge-ok' : 'badge-muted');
+      const warning = museDeliveryState(profile);
+      chip.className = 'badge ' + (profile.busy || mismatched(profile) || warning ? 'badge-warn' : profile.ready ? 'badge-ok' : 'badge-muted');
       const stateLabel = profile.recovering ? '🟡 Đang khôi phục tab' : profile.busy ? '⚡ Đang chạy'
-        : profile.ready ? '🟢 Sẵn sàng'
+        : profile.ready ? (warning ? '🟡 Đã kết nối' : '🟢 Đã giao video')
         : (profile.online ? '🟡 ' : '⚪ ') + unavailable(profile);
       const version = profile.extension_version ? ' · v' + profile.extension_version : '';
+      const metrics = profile.media_stats;
+      const summary = metrics ? ' · 24h: ' + metrics.completed + ' xong, ' + metrics.failed + ' lỗi'
+        + (metrics.avg_seconds != null ? ' · TB ' + metrics.avg_seconds + 's' : '') : '';
       chip.textContent = profile.name + version + ' · ' + stateLabel +
-        (mismatched(profile) ? ' · Kiểm tra phiên bản ' + data.extension_target : '');
+        (warning ? ' · ' + warning : '') +
+        (mismatched(profile) ? ' · Kiểm tra phiên bản ' + data.extension_target : '') + summary;
       return chip;
     }));
   }
@@ -345,14 +361,14 @@ function displayMuseChromeProfiles(data) {
   const active = data.profiles.find(profile => profile.id === data.selected);
   if (data.pool) {
     status.textContent = readyCount
-      ? `Chế độ Pool đang bật: ${readyCount}/${data.profiles.length} trình duyệt Chrome sẵn sàng` +
-        (busyCount ? ` (${busyCount} đang xử lý)` : '') +
-        ' — tự động chạy song song 1 phim / 1 trình duyệt và chia cảnh khi chạy 1 phim.'
-      : 'Chế độ Pool đang bật nhưng chưa có tab Muse nào mở. Hãy mở tab Muse ở ít nhất 1 profile Chrome.';
+      ? `${readyCount}/${data.profiles.length} tab có thể nhận lệnh. ${busyCount} đang xử lý. ` +
+        `${data.profiles.filter(p => p.ready && !mismatched(p) && !museDeliveryState(p)).length} phiên đã giao video trong 60 phút qua và không còn lỗi kiểm tra hình.`
+      : 'Chưa có tab nhận lệnh. Xem trạng thái từng profile bên dưới.';
   } else if (active?.ready) status.textContent = 'Đang dùng phiên Muse của ' + active.name + '.';
   else if (active?.reload) status.textContent = 'Tải lại tiện ích trong chrome://extensions rồi mở lại tab Muse cho Studio.';
   else if (active) status.textContent = 'Mở tab Muse cho Studio trong profile đã chọn rồi tải lại danh sách.';
   else status.textContent = 'Ghép nối từ 2 profile Chrome trở lên để tự động chạy song song nhiều phim cùng lúc.';
+  if (data.queued > 0) status.textContent += ' Còn ' + data.queued + ' yêu cầu đang chờ.';
   const outdated = data.profiles.filter(mismatched);
   if (outdated.length) {
     status.textContent += ' Phiên bản tiện ích chưa đồng bộ ở ' + outdated.map(p => p.name).join(', ') +
