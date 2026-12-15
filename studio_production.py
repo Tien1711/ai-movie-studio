@@ -81,6 +81,9 @@ def input_signature(video, scene):
                                          "clip_audio_mode", "clip_parallel_mode", "reference_mode",
                                          "continuity_notes", "voice")}
     context["scene"] = {k: scene.get(k) for k in fields}
+    # Preserve existing receipts for shots without a scripted end frame.
+    if scene.get("exit_state"):
+        context["scene"]["exit_state"] = scene["exit_state"]
     context["plan"] = direction(video, scene["index"])
     if context["plan"]["linked"]:
         prev = next((s for s in video["scenes"] if s["index"] == scene["index"] - 1), {})

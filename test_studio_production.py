@@ -139,11 +139,12 @@ def test_review_resumes_confirmed_task_with_zero_new_budget(job):
     assert job["status"] == "completed"
 
 
-def test_never_reattach_an_old_clip_to_modified_scene(job):
+@pytest.mark.parametrize("field", ["prompt", "exit_state"])
+def test_never_reattach_an_old_clip_to_modified_scene(job, field):
     scene = job["scenes"][0]
     job["production_pending"] = {"1":dict(task="confirmed", stage="clip",
                                            signature=prod.input_signature(job, scene))}
-    scene["prompt"] = "An entirely new shot"
+    scene[field] = "An entirely new shot"
     with pytest.raises(ValueError, match="đã thay đổi"):
         queue(job)
     wf.produce.assert_not_awaited()
