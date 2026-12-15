@@ -790,7 +790,13 @@ test('watcher relaunches a real stopped loopback service without touching Chrome
     const s=http.createServer((req,res)=>{res.setHeader('Connection','close');res.end('ok');s.close();});
     s.listen(Number(process.argv[2]),'127.0.0.1',()=>require('fs').writeFileSync('port',String(s.address().port)));
     setTimeout(()=>s.close(),10000).unref();`);
-  const launch=port=>launchService(process.execPath,[entry,String(port)],dir,join(dir,'test.log'));
+  const launch=port=>{
+    const service=launchService(process.execPath,[entry,String(port)],dir,join(dir,'test.log'));
+    // The supervisor intentionally unrefs its long-lived workers. This test
+    // owns a short-lived fixture and must keep Node alive until its exit.
+    service.ref();
+    return service;
+  };
   let child=launch(0), port, exited=once(child,'exit');
   for(let i=0;i<150&&!port;i++) {
     await new Promise(resolve=>setTimeout(resolve,20));
