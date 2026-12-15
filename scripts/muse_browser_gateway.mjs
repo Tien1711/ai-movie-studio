@@ -704,6 +704,18 @@ export function createGateway(driver, key, { profiles = new ChromeProfiles(), op
         profiles.recoverIdleWorker(id);
         return send(response, 202, { scheduled: true });
       }
+      if (request.method === 'POST' && path === '/admin/chrome-profiles/open') {
+        const { restoreProfile, launchMissing } = await jsonBody(request);
+        const workers = profiles.list().profiles;
+        if (!workers.length) throw new RequestError(409, 'Chưa ghép nối profile Muse.');
+        const scheduled = profiles.requestOpen(restoreProfile);
+        const missing = workers.filter(p => !p.online && !p.busy).length;
+        if (launchMissing === true && restoreProfile === undefined && missing && openWorkers && Date.now() >= nextLaunch) {
+          nextLaunch = Date.now() + 30000;
+          openWorkers();
+        }
+        return send(response, 202, { ok: true, scheduled, missing });
+      }
       if (request.method === 'POST' && path === '/admin/chrome-profiles/wake') {
         profiles.requestWake();
         return send(response, 200, { woke: true, ...profiles.list() });

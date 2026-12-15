@@ -491,17 +491,18 @@ def windows_studio(monkeypatch):
     monkeypatch.setattr(studio, "os", windows_os)
 
 
-def test_launch_muse_chrome_workers_invokes_explorer_on_bat(monkeypatch, windows_studio):
+def test_launch_muse_chrome_workers_uses_shared_gateway_without_explorer(monkeypatch, windows_studio):
     import subprocess
 
     calls = []
 
-    def fake_popen(args, **kwargs):
-        calls.append(args)
-        return object()
+    async def request_open(method, path, **kwargs):
+        calls.append((method, path, kwargs))
+        return {"ok": True, "scheduled": 5, "missing": 0}
 
     monkeypatch.setattr(studio, "_get_windows_desktop_name", lambda: "Default")
-    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(studio, "_browser_profiles_request", request_open)
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("unexpected local launch"))
 
     client = TestClient(studio.app, base_url="http://127.0.0.1:8000")
     response = client.post(
@@ -511,10 +512,8 @@ def test_launch_muse_chrome_workers_invokes_explorer_on_bat(monkeypatch, windows
     assert response.status_code == 200
     body = response.json()
     assert body["ok"] is True
-    assert body["script"] == "start_muse_browsers_silent.bat"
-    assert len(calls) == 1
-    assert calls[0][0] == "explorer.exe"
-    assert calls[0][1].endswith("start_muse_browsers_silent.bat")
+    assert body["scheduled"] == 5 and body["missing"] == 0
+    assert calls == [("POST", "/open", {"json": {"launchMissing": True}})]
 
 
 def test_launch_muse_chrome_workers_refuses_hidden_desktop(monkeypatch, windows_studio):

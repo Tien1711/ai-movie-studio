@@ -199,7 +199,7 @@ async function chooseMuseTab() {
   if (!target) {
     const pending = (await chrome.tabs.query({})).find(t => t.pendingUrl?.startsWith(MUSE_ORIGIN + '/')
       || t.url?.startsWith(MUSE_ORIGIN + '/'));
-    target = pending || await chrome.tabs.create({ url: MUSE_ORIGIN + '/', active: false });
+    target = pending || await chrome.tabs.create({ url: MUSE_ORIGIN + '/', active: true });
     await chrome.storage.session.set({lastContentPollAt:Date.now()});
     observedTabs = 1;
   }
@@ -253,6 +253,23 @@ async function watchdogTick() {
   } finally {
     watchdogBusy = false;
   }
+}
+
+// Only the explicit per-profile repair may move an old worker window that
+// was hidden by the legacy Windows launcher. Keep the live document intact.
+async function revealMuseTab(tabId, restore) {
+  if (restore) {
+    const windows = await chrome.windows.getAll({ populate: true, windowTypes: ['normal'] });
+    const source = windows.find(w => w.tabs?.length === 1 && w.tabs[0].id === tabId);
+    const destination = windows.find(w => w.id !== source?.id);
+    const tab = source?.tabs[0];
+    if (windows.length === 2 && destination && tab?.url?.startsWith(MUSE_ORIGIN + '/')
+        && !tab.pinned && !tab.audible && !tab.pendingUrl && !tab.discarded
+        && (tab.groupId ?? -1) === -1 && source.incognito === destination.incognito) {
+      await chrome.tabs.move(tabId, { windowId: destination.id, index: -1 }).catch(() => {});
+    }
+  }
+  await wakeTab(tabId, { focusWindow: true });
 }
 
 async function openMuse() {
@@ -344,6 +361,9 @@ async function handle(message, sender) {
     if (result?.command) {
       await chrome.storage.session.set({ leasedTabId: sender.tab.id });
       await wakeTab(sender.tab.id);
+    } else if (result?.openMuse && !message.activeId && !message.needsApproval
+        && (!message.blocked || message.availability === 'draft') && !session.leasedTabId) {
+      await revealMuseTab(sender.tab.id, result.openMuse === 'restore');
     } else if (stalled && await wakeStalledWindow(sender.tab.id)) {
       // Let the page hydrate. Do not undo the wake with an immediate reload.
       await chrome.storage.session.set({lastReloadAt:Date.now()});
@@ -395,6 +415,12 @@ chrome.tabs.onRemoved.addListener(async tabId => {
 chrome.runtime.onStartup.addListener(() => {
   ensureWatchdogAlarm();
   void watchdogTick().catch(() => {});
+});
+
+// Opening a profile while another Chrome process is running need not start
+// the browser again. Do not wait for the next alarm on a blank new window.
+chrome.windows?.onCreated?.addListener(win => {
+  if (win.type === 'normal' && !win.incognito) void watchdogTick().catch(() => {});
 });
 
 chrome.runtime.onInstalled.addListener(async () => {

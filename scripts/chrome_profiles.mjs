@@ -70,6 +70,7 @@ export class ChromeProfiles {
     this.recovering = new Map();
     this.busyRecovery = new Map();
     this.wakeRequestedUntil = 0;
+    this.openRequests = new Map();
     this.readyWaiters = new Set();
   }
 
@@ -330,6 +331,18 @@ export class ChromeProfiles {
     this.requestWake();
   }
 
+  requestOpen(restoreProfile) {
+    const targets = this.saved.profiles.filter(p => restoreProfile === undefined || p.id === restoreProfile);
+    if (restoreProfile !== undefined && !targets.length) throw new RequestError(404, 'Profile không tồn tại.');
+    let scheduled = 0;
+    for (const {id} of targets) {
+      if (this.pending.has(id)) continue;
+      this.openRequests.set(id, { until: Date.now() + 60000, restore: restoreProfile === id });
+      scheduled++;
+    }
+    return scheduled;
+  }
+
   recoverIdleWorker(id) {
     const state = this.online.get(id);
     if (!this.readiness(id).online || this.pending.has(id) || !state?.tab
@@ -410,6 +423,17 @@ export class ChromeProfiles {
       availability: AVAILABILITY.has(availability) ? availability : undefined,
       extensionVersion: typeof extensionVersion === 'string' && /^\d+(\.\d+){1,3}$/.test(extensionVersion) ? extensionVersion : undefined,
       protocol, mainChat: mainChat === true, seen: now });
+    // Explicit launch selects the existing document, even with an unsent
+    // draft. It must never be interpreted as permission to refresh or send.
+    const open = this.openRequests.get(id);
+    if (open && (open.until <= now || existing)) this.openRequests.delete(id);
+    else if (open && !activeId && !needsApproval && compatible
+        && (!isBlocked || availability === 'draft') && typeof extensionVersion === 'string'
+        && /^\d+(\.\d+){1,3}$/.test(extensionVersion)
+        && extensionVersion.localeCompare('1.5.40', 'en', { numeric: true }) >= 0) {
+      this.openRequests.delete(id);
+      return { command: null, openMuse: open.restore ? 'restore' : 'activate' };
+    }
     if (this.busyRecovery.has(id) && now >= recovery.after) {
       const signal = this.recoverySignal(id, now);
       if (signal.recover) this.busyRecovery.delete(id);

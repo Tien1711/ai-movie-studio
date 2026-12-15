@@ -37,9 +37,21 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     const data = await res.json();
     if (recovery && !data.pool) process.exit(0);
     profiles = data.profiles;
+    // A manual launch must also select Muse in already-running profiles.
+    // Keep this separate from the offline list: never spawn a second copy
+    // on a failed activation request. Scheduled recovery stays in background.
+    if (!recovery && profiles.length) {
+      try {
+        const open = await fetch('http://127.0.0.1:' + port + '/admin/chrome-profiles/open', {
+          method: 'POST', body: '{}', redirect: 'error', signal: AbortSignal.timeout(4000),
+          headers: { Authorization: 'Bearer ' + process.env.MUSE_BROWSER_KEY, 'Content-Type': 'application/json' },
+        });
+        if (!open.ok) throw new Error('HTTP ' + open.status);
+      } catch { console.error('Could not activate existing Muse tabs. Check gateway version.'); }
+    }
   } catch {
-    if (recovery) process.exit(1);
-    console.error('Gateway unavailable. Starting configured Muse profiles.');
+    console.error('Cannot verify existing profiles. Start the Studio gateway with its configured environment first.');
+    process.exit(1);
   }
-  for (const number of missingWorkers(cache, profiles, recovery || profiles.length > 0)) console.log(number);
+  for (const number of missingWorkers(cache, profiles, true)) console.log(number);
 }

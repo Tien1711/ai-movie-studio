@@ -552,10 +552,10 @@ async function launchMuseChromeWorkers(btn) {
   const origLabels = new Map(buttons.map(b => [b, b.textContent]));
   buttons.forEach(b => {
     b.disabled = true;
-    b.textContent = '⏳ Đang mở 5 Chrome...';
+    b.textContent = 'Đang mở Muse…';
   });
   const statusEl = document.getElementById('museChromeProfileStatus');
-  if (statusEl) statusEl.textContent = 'Đang chạy start_muse_browsers_silent.bat...';
+  if (statusEl) statusEl.textContent = 'Đang tìm tab Muse trong từng profile…';
   try {
     const response = await apiFetch('/api/settings/muse/chrome-profiles/launch-workers', {
       method: 'POST',
@@ -564,7 +564,7 @@ async function launchMuseChromeWorkers(btn) {
     if (!response.ok) {
       throw new Error(typeof data.detail === 'string' ? data.detail : 'Không thể mở 5 Chrome chạy nền.');
     }
-    const msg = data.message || 'Đang mở 5 trình duyệt Muse chạy nền...';
+    const msg = 'Đang chọn tab Muse có sẵn và mở profile còn thiếu. Bản nháp được giữ nguyên.';
     if (statusEl) statusEl.textContent = msg;
     if (typeof window.showToast === 'function') window.showToast(msg, 'info');
     setTimeout(() => {

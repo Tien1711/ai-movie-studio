@@ -4985,19 +4985,9 @@ async def launch_muse_chrome_workers(request: Request):
                 "hoặc khởi động Studio từ terminal Windows của bạn để dùng nút này."
             ),
         )
-    bat_path = (Path(__file__).resolve().parent / "start_muse_browsers_silent.bat").resolve()
-    if not bat_path.is_file():
-        raise HTTPException(status_code=404, detail=f"Không tìm thấy {bat_path.name} trong thư mục ứng dụng.")
-    import subprocess
-    try:
-        subprocess.Popen(["explorer.exe", str(bat_path)])
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Không thể khởi chạy {bat_path.name}: {exc}")
-    return {
-        "ok": True,
-        "script": bat_path.name,
-        "message": "Đang mở 5 Chrome Worker độc lập chạy nền (không tắt trình duyệt cá nhân của bạn)...",
-    }
+    # Both Studio instances share the gateway. Launching via Explorer loses
+    # inherited environment variables when the release has no local .env.
+    return await _browser_profiles_request("POST", "/open", json={"launchMissing": True})
 
 
 async def _check_muse_gateway(provider: str, url: str, key: Optional[str]):

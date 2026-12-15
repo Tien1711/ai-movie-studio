@@ -1198,6 +1198,47 @@ test('worker launcher uses the current five Chrome names and skips online or amb
   assert.deepEqual(missingWorkers({ ...cache, 'Profile 99': { name: '1234' } }, online), []);
 });
 
+test('both Studios can open the same online pool without blank windows and launch offline profiles once', async () => {
+  const profiles = new ChromeProfiles();
+  let launches=0;
+  await withGateway(new FakeBrowser(),async(request,base)=>{
+    const path='/admin/chrome-profiles/open';
+    const open=async()=>(await request(path,{launchMissing:true})).json();
+    assert.equal((await request(path,{launchMissing:true})).status,409);
+    const {accounts,poll}=await pairProfiles(request,base,5);
+    await Promise.all(accounts.map(poll));
+    assert.equal((await open()).missing,0);
+    assert.equal((await open()).scheduled,5);
+    assert.equal(launches,0);
+    profiles.online.delete(accounts[3].id);
+    assert.equal((await open()).missing,1);
+    await open();
+    assert.equal(launches,1);
+  },{profiles,openWorkers:()=>{launches++}});
+});
+
+test('manual open is authenticated, once per profile and never reloads a draft', async () => {
+  const profiles = new ChromeProfiles();
+  await withGateway(new FakeBrowser(), async (request, base) => {
+    const { accounts:[{id,tab},other] } = await pairProfiles(request,base,2);
+    const path='/admin/chrome-profiles/open';
+    assert.equal((await fetch(base+path,{method:'POST'})).status,401);
+    assert.equal((await request(path,{restoreProfile:'unknown'})).status,404);
+    assert.equal((await request(path,{restoreProfile:id})).status,202);
+    const draft={tab,protocol:2,mainChat:true,blocked:true,ready:false,availability:'draft',extensionVersion:'1.5.40'};
+    assert.equal(profiles.poll(other.id,{...draft,tab:other.tab}).openMuse,undefined);
+    assert.equal(profiles.poll(id,{...draft,needsApproval:true}).openMuse,undefined);
+    assert.equal(profiles.poll(id,{...draft,extensionVersion:'1.5.39'}).openMuse,undefined);
+    assert.deepEqual(profiles.poll(id,draft),{command:null,openMuse:'restore'});
+    assert.equal(profiles.readiness(id).ready,false);
+    assert.equal(profiles.poll(id,draft).openMuse,undefined);
+    assert.equal((await request(path,{})).status,202);
+    assert.deepEqual(profiles.poll(id,draft),{command:null,openMuse:'activate'});
+    profiles.openRequests.get(other.id).until=0;
+    assert.equal(profiles.poll(other.id,{...draft,tab:other.tab}).openMuse,undefined);
+  },{profiles});
+});
+
 test('busy worker recovery is authenticated, single-use and confined to the idle document', async () => {
   const profiles = new ChromeProfiles(undefined, undefined, { notReadyRecoverMs: 0, recoverCooldownMs: 0 });
   await withGateway(new FakeBrowser(), async (request, base) => {
@@ -1311,6 +1352,28 @@ test('open button, startup and watchdog reuse a single tab and never duplicate a
   broken=true;
   await assert.rejects(ctx.one(),/query failed/);
   assert.equal(created,1);
+});
+
+test('manual activation preserves the tab and only targeted recovery can move a single legacy tab',async()=>{
+  const source=readFileSync(new URL('../chrome-muse-profile/background.js',import.meta.url),'utf8');
+  const tab={id:9,windowId:7,url:'https://muse.ai/'};
+  const windows=[{id:7,tabs:[tab]},{id:8,tabs:[{id:11}]}];
+  const moves=[],activations=[],event={addListener(){}};
+  const ctx={chrome:{
+    storage:{local:{setAccessLevel:async()=>{}}},
+    windows:{getAll:async()=>windows,get:async()=>null},
+    tabs:{get:async()=>tab,move:async(id,pos)=>moves.push([id,pos.windowId]),update:async(id,v)=>activations.push([id,v.active]),onRemoved:event},
+    alarms:{get:async()=>({}),onAlarm:event},runtime:{onMessage:event,onInstalled:event,onStartup:event}
+  }};
+  runInNewContext(source+';globalThis.reveal=revealMuseTab',ctx);
+  await ctx.reveal(9,false);
+  assert.deepEqual(moves,[]);
+  await ctx.reveal(9,true);
+  assert.deepEqual(moves,[[9,8]]);
+  tab.pinned=true;
+  await ctx.reveal(9,true);
+  assert.equal(moves.length,1);
+  assert.deepEqual(activations,[[9,true],[9,true],[9,true]]);
 });
 
 test('duplicate cleanup retains drafts, active work, pinned tabs, side chats and protected tabs',async()=>{
