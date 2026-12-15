@@ -1654,9 +1654,12 @@ STORY_AMBIENCE_DIRECTION = (
 )
 
 
-def environment_only(scene):
+def environment_only(scene, audio_mode=None):
     """Explicit scenery shots must not inherit actor directions."""
-    if scene.get("characters") or any((scene.get(k) or "").strip() for k in ("dialogue", "voiceover")):
+    if scene.get("characters") or (scene.get("dialogue") or "").strip():
+        return False
+    # Narrated Studio films mix the narrator separately, after video generation.
+    if audio_mode != "narrated" and (scene.get("voiceover") or "").strip():
         return False
     return scene.get("environment_only") is True or bool(re.search(
         r"\b(?:no people|no humans|no persons|unpopulated landscape|không có người)\b",
@@ -1724,10 +1727,11 @@ async def _render_story_clip(video, scene, index, directory, destination, cancel
                    "Use the reference for visual continuity. Only show characters present in this beat. "
                    f"Keep lettering and subtitles out of the generated footage. {identity_guide}"),
     }
-    if environment_only(scene):
+    if environment_only(scene, audio_mode):
+        shot["environment_only"] = True
         shot["prompt"] = (
             f"{scene['prompt']}\nEmpty setting only. Keep all people out of frame from beginning to end. "
-            "One continuous moving shot with natural environmental sounds only. "
+            "One continuous take. Follow the scripted framing. Pure environmental Foley and location ambience only. "
             f"No speech, music, lettering or subtitles. {identity_guide}"
         )
     (directory / "scenes").mkdir(exist_ok=True)

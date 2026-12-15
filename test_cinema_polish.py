@@ -613,6 +613,39 @@ def test_narrated_clip_measures_speech_before_muse(tmp_path, monkeypatch):
         asyncio.run(wf.produce(video, scene, "clip", tmp_path, lambda *_: None))
     assert render.await_args.args[1]["duration"] == 8
 
+def test_narrated_landscape_keeps_final_frame_without_actor_cues(tmp_path, monkeypatch):
+    import batch_engine
+
+    monkeypatch.setattr(batch, "BATCH_DIR", tmp_path)
+    monkeypatch.setattr(batch, "muse_connection", lambda _: ("browser", "http://muse.test", "fixture"))
+    monkeypatch.setattr(wf.media, "get_media_duration", lambda _: 3)
+    shot = dict(index=1, duration=6, prompt="Cove in rain, no people", frame="a"*32+".webp",
+                frame_approved=True, voiceover="Đêm ấy, đèn vụt tắt.", speech="b"*32+".mp3",
+                exit_state="One amber window remains visible on the hill.")
+    video = dict(id="bv_12345678", voice="Narrator", clip_audio_mode="narrated",
+                 visual_style="cinematic", aspect_ratio="16:9", scenes=[shot])
+    assets = tmp_path / video["id"] / "media"
+    assets.mkdir(parents=True)
+    for key in ("frame", "speech"):
+        (assets / shot[key]).write_bytes(b"fixture")
+    assert not batch.environment_only(shot, "native")
+    assert not batch.environment_only(dict(shot, characters=["Mai"]), "narrated")
+    assert not batch.environment_only(dict(shot, dialogue="Mai: Đèn!"), "narrated")
+
+    async def capture(_, scene, *args, **kwargs):
+        built = batch_engine.build_scene_prompt(scene, None, "Narrator", "tts")
+        assert built["speech_mode"] == "offscreen_narration"
+        assert scene["voiceover"] == shot["voiceover"]
+        assert shot["exit_state"] in built["prompt"]
+        assert "Pure environmental Foley" in built["prompt"]
+        assert not any(cue in built["prompt"] for cue in ("physical acting", "facial expressions", "recurring faces"))
+        raise RuntimeError("reached Muse")
+
+    monkeypatch.setattr(batch_engine, "process_scene", capture)
+    with pytest.raises(RuntimeError, match="reached Muse"):
+        asyncio.run(wf.produce(video, shot, "clip", tmp_path, lambda *_: None))
+
+
 def test_native_clip_prompts_keep_speaker_and_foley_across_three_beats(tmp_path, monkeypatch):
     import batch_engine
 

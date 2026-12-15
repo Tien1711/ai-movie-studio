@@ -49,6 +49,36 @@ def queue(v, **overrides):
     prod.enqueue(wf, v["id"], routes.ProductionRequest(**{**args, **overrides}))
 
 
+@pytest.mark.parametrize("recover", [True, False])
+def test_batch_timeout_preserves_completed_writing(job, monkeypatch, recover):
+    job["workshop"] = {"topic": "Bến Lau"}
+    scene = job["scenes"][0]
+    job["scenes"] = [dict(scene, index=i, prompt=scene["prompt"] if i == 2 else "",
+                          clip="c"*32+".mp4", clip_frame=scene["frame"]) for i in range(1, 6)]
+    calls = []
+
+    async def write(video, indexes):
+        calls.append(list(indexes))
+        if len(indexes) > 1 or not recover:
+            raise wf.MuseChatTimeout("timeout")
+        video["scenes"][indexes[0]-1]["prompt"] = "written"
+
+    monkeypatch.setattr(wf, "write_beats", write)
+    queue(job, budget=0)
+    wf.run(copy.deepcopy(job))
+    assert job["scenes"][1]["prompt"] == "An empty pier"
+    assert [e["stage"] for e in job["production_report"]["events"]].count("write_retry") == 1
+    wf.produce.assert_not_awaited()
+    if recover:
+        assert calls == [[1, 3, 4], [1], [3], [4], [5]]
+        assert job["status"] == "completed"
+        assert all(s["prompt"] for s in job["scenes"])
+    else:
+        assert calls == [[1, 3, 4], [1]]
+        assert job["status"] == "review"
+        wf.export.assert_not_awaited()
+
+
 def test_complete_job_records_budget_and_approval(job):
     queue(job)
     wf.run(copy.deepcopy(job))
@@ -181,6 +211,9 @@ def test_motion_retry_only_within_authorized_budget(job, retry, budget, attempts
     wf.run(copy.deepcopy(job))
     assert wf.produce.await_count == attempts
     assert wf.export.await_count == attempts - 1
+    assert "Sai áo" not in wf.produce.await_args_list[0].args[0]["director_notes"]
+    if attempts == 2:
+        assert "AVOID (not actions to perform): Sai áo" in wf.produce.await_args.args[0]["director_notes"]
 
 
 def test_different_transcript_never_reorders_a_video(job):

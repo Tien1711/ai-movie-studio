@@ -42,6 +42,36 @@ def test_single_arc_for_runtime(n):
         assert roles.index("REVERSAL") < roles.index("CLIMAX") < n-1
 
 
+def test_outline_recovers_once_with_new_route(sample, monkeypatch):
+    video = dict(workshop=dict(story_mode="short", topic="Bến Lau"), scenes=[dict(index=1, duration=6)])
+    calls = []
+
+    async def ask(prompt, brief):
+        calls.append((wf.current_muse_affinity(), prompt, brief))
+        if len(calls) == 1:
+            raise wf.MuseChatUnavailable("turn missing")
+        return sample["arc"]
+
+    monkeypatch.setattr(wf, "ask_json", ask)
+    with wf.muse_affinity_scope("bv_aa345678"):
+        assert asyncio.run(wf.prepare_story(video))
+        assert not asyncio.run(wf.prepare_story(video))
+        assert wf.current_muse_affinity() == "bv_aa345678"
+    assert len(calls) == 2 and calls[0][1:] == calls[1][1:]
+    assert calls[1][0] and calls[0][0] != calls[1][0]
+    assert video["workshop"]["arc"] == sample["arc"]
+
+
+@pytest.mark.parametrize("error,attempts", [(wf.MuseChatTimeout, 2), (ValueError, 1)])
+def test_outline_stops_on_exhaustion_or_permanent_error(monkeypatch, error, attempts):
+    video = dict(workshop=dict(story_mode="short", topic="Bến Lau"), scenes=[dict(index=1, duration=6)])
+    ask = AsyncMock(side_effect=error("provider error"))
+    monkeypatch.setattr(wf, "ask_json", ask)
+    with pytest.raises(error, match="provider error"):
+        asyncio.run(wf.prepare_story(video))
+    assert ask.await_count == attempts and "arc" not in video["workshop"]
+
+
 def test_example_is_local_and_editable(client, monkeypatch):
     api = AsyncMock(side_effect=AssertionError("Example must be offline"))
     monkeypatch.setattr(wf, "ask_json", api)

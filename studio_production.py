@@ -208,7 +208,13 @@ async def execute(wf, video):
             "action": stage, "clip_parallel_mode": video.get("clip_parallel_mode", "sequential"),
             "browser_tasks": {key: current["task"]} if current.get("task") else {}})
         plan = direction(video, idx)
-        local["director_notes"] = plan["instruction"] + (" Correct the previous take: " + current["fix"] if current.get("fix") else "")
+        local["director_notes"] = plan["instruction"]
+        if current.get("fix"):
+            local["director_notes"] += (
+                " Previous take defects to AVOID (not actions to perform): " + current["fix"]
+                + ". Preserve the reference composition and object identities through the cut. "
+                "Use only the scripted camera motion, no extra zoom, pan or cut."
+            )
         await wf.produce(local, scene, stage, work, progress)
         del pending[key]
         record(idx, stage, "Đã lưu tư liệu")
@@ -327,11 +333,20 @@ async def execute(wf, video):
                 raise ValueError("Chưa có yêu cầu viết kịch bản.")
             if missing and await wf.prepare_story(video):
                 persist("Đã chốt mạch truyện", workshop=video["workshop"])
+            write_size = 3
             while missing:
                 pending["preparation"] = {"stage": "write"}
                 record(missing[0], "write", "Đang viết kịch bản")
-                await wf.write_beats(video, missing[:3])
-                missing = missing[3:]
+                batch = missing[:write_size]
+                try:
+                    await wf.write_beats(video, batch)
+                except wf.MuseChatTimeout:
+                    if len(batch) == 1:
+                        raise
+                    write_size = 1
+                    record(batch[0], "write_retry", "Muse phản hồi chậm, chuyển sang viết từng cảnh")
+                    continue
+                missing = missing[len(batch):]
                 del pending["preparation"]
                 persist("Đã lưu kịch bản")
             portraits = [p for p in video.get("cast", []) if p.get("auto_cast") and not p.get("avatar")]

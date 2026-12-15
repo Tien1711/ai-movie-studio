@@ -783,14 +783,26 @@ async def prepare_story(v):
     if spec.get("story_mode") != "short" or spec.get("arc"):
         return False
     prompt = short_drama.OUTLINE
+    brief = short_drama.outline_input(v)
+    reroute = False
     for attempt in range(2):
         try:
-            result = await ask_json(prompt, short_drama.outline_input(v))
+            if reroute:
+                # The outline is self-contained text. Release the sticky route
+                # for this request only, without changing later media routing.
+                with muse_affinity_scope(uuid.uuid4().hex):
+                    result = await ask_json(prompt, brief)
+            else:
+                result = await ask_json(prompt, brief)
             try:
                 spec["arc"] = short_drama.validate_outline(result)
             except ValueError as exc:
                 raise MuseScriptFormatError(str(exc)) from exc
             return True
+        except MuseChatUnavailable:
+            if attempt:
+                raise
+            reroute = True
         except MuseScriptFormatError as exc:
             if attempt:
                 raise
@@ -1323,7 +1335,7 @@ async def produce(v, s, action, work, progress):
         acting_guard = (
             " Natural understated film acting, realistic facial proportions, "
             "no exaggerated crying, no red swollen nose, no bulging eyes."
-            if v.get("visual_style") == "cinematic" and not batch.environment_only(s)
+            if v.get("visual_style") == "cinematic" and not batch.environment_only(s, v.get("clip_audio_mode"))
             else ""
         )
         setting_lead = f"Setting & lighting continuity: {setting_txt}. " if setting_txt else ""
@@ -1536,7 +1548,9 @@ async def produce(v, s, action, work, progress):
             clip_prompt += "\n" + short_drama.shot_notes(s)
         if v.get("director_notes"):
             clip_prompt += "\n" + v["director_notes"]
-        if (v.get("visual_style") == "cinematic" and not batch.environment_only(s)
+        if s.get("exit_state"):
+            clip_prompt += "\nRequired final frame at the cut: " + str(s["exit_state"])[:300]
+        if (v.get("visual_style") == "cinematic" and not batch.environment_only(s, v.get("clip_audio_mode"))
                 and "no exaggerated crying" not in clip_prompt.casefold()):
             clip_prompt = clip_prompt + " Natural understated film acting, realistic facial expressions, no exaggerated crying or bulging eyes."
         shot = {

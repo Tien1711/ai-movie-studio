@@ -1460,7 +1460,7 @@ def build_scene_prompt(
     else:
         # 🎙️ CHẾ ĐỘ LỒNG TIẾNG TTS: Tách biệt tuyệt đối kể ngôi thứ 3 (im lặng trên hình) vs thoại nhân vật (khớp môi)
         if speech_mode == "offscreen_narration":
-            if "closed mouth" not in p_lower and "silent physical acting" not in p_lower:
+            if not scene.get("environment_only") and "closed mouth" not in p_lower and "silent physical acting" not in p_lower:
                 prompt += (
                     ", silent physical acting with closed mouths and expressive eyes; "
                     "characters act through movement, posture, and glances without speaking. "
