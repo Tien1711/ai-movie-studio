@@ -181,7 +181,7 @@ async def audit(video, scene, options, wf):
         try:
             motion = await inspect_motion(video, scene, path, wf.asset_path(vid, scene["frame"]),
                                           wf.asset_path(vid, prev_token) if prev_token else None,
-                                          wf.ask_json, result)
+                                          wf.ask_vision_json, result)
         except Exception as exc:
             # Keep independent technical and speech evidence. An unavailable
             # reviewer must never authorize a paid regeneration.

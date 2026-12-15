@@ -169,13 +169,41 @@ def test_production_preflight_requires_fresh_results_after_restart():
     assert delivery_errors(pool, "target", now)
 
 
+def test_lost_vision_rechecks_same_sheet_without_retrying_negative_review(monkeypatch):
+    routes_seen = []
+    verdict = dict(passed=False, score=54, issues=["Sai áo"])
+
+    async def vision(system, user, reference_image):
+        routes_seen.append(wf.current_muse_affinity())
+        assert (system, user, reference_image) == ("review", "shot", "sheet")
+        if len(routes_seen) == 1:
+            raise wf.MuseChatUnavailable("lost turn")
+        return verdict
+
+    monkeypatch.setattr(wf, "ask_json", vision)
+    with wf.muse_affinity_scope("bv_aa345678"):
+        result = asyncio.run(wf.ask_vision_json("review", "shot", reference_image="sheet"))
+        assert wf.current_muse_affinity() == "bv_aa345678"
+    assert result == verdict and len(routes_seen) == 2
+    assert routes_seen[1] and routes_seen[0] != routes_seen[1]
+
+
+@pytest.mark.parametrize("error,count", [(wf.MuseChatTimeout, 2), (ValueError, 1)])
+def test_vision_retry_is_bounded_and_never_retries_auth(monkeypatch, error, count):
+    ask = AsyncMock(side_effect=error("unavailable"))
+    monkeypatch.setattr(wf, "ask_json", ask)
+    with pytest.raises(error, match="unavailable"):
+        asyncio.run(wf.ask_vision_json("review", "shot", reference_image="sheet"))
+    assert ask.await_count == count
+
+
 def test_missing_vision_preserves_other_results(monkeypatch):
     technical = dict(passed=True, issues=[], has_audio=True, duration_s=8)
     monkeypatch.setattr(qc, "qc_clip", lambda *args: technical)
     monkeypatch.setattr(review, "inspect_motion", AsyncMock(side_effect=TimeoutError("Vision timeout")))
     monkeypatch.setattr(review, "speech_check", lambda *args: dict(passed=True, transcript=""))
     monkeypatch.setattr(review, "spoken", lambda *args: "")
-    engine = SimpleNamespace(asset_path=lambda v, token: token, ask_json=AsyncMock())
+    engine = SimpleNamespace(asset_path=lambda v, token: token, ask_vision_json=AsyncMock())
     scene = dict(index=1, clip="clip.mp4", frame="frame.jpg")
     result = asyncio.run(review.audit(dict(id="v", scenes=[scene]), scene,
                                       dict(motion_check=True, speech_check=True), engine))

@@ -5,6 +5,7 @@ import base64
 import hashlib
 import io
 import json
+import logging
 import math
 import os
 import re
@@ -643,6 +644,18 @@ async def ask_json(system, user, reference_image=None, response_parser=parse_llm
             "content"
         ) or ""
         return response_parser(raw)
+
+
+async def ask_vision_json(system, user, *, reference_image):
+    """Repeat a lost read-only review once, never a negative verdict or a media order."""
+    try:
+        return await ask_json(system, user, reference_image=reference_image)
+    except MuseChatUnavailable as exc:
+        logging.getLogger(__name__).warning(
+            "Muse Vision unavailable (%s), retrying review with a fresh route", type(exc).__name__
+        )
+        with muse_affinity_scope(uuid.uuid4().hex):
+            return await ask_json(system, user, reference_image=reference_image)
 
 
 def validate_workshop_script(data, indexes, infer_cast):
@@ -1385,7 +1398,7 @@ async def produce(v, s, action, work, progress):
         if v.get("vision_qc") and batch.active_muse_provider() == "browser":
             progress(idx, "AI Vision chấm điểm đồng nhất ảnh")
             visual_report = await qc.evaluate_visual_consistency(
-                str(dest), ref, s.get("prompt", ""), ask_json
+                str(dest), ref, s.get("prompt", ""), ask_vision_json
             )
             if (not visual_report.get("passed") and not visual_report.get("unavailable")
                     and not tracking.get("resume_browser_task")):
@@ -1406,7 +1419,7 @@ async def produce(v, s, action, work, progress):
                     retry_dest = new_asset(vid, "webp")
                     image_to_webp(retry_path, retry_dest)
                     retry_report = await qc.evaluate_visual_consistency(
-                        str(retry_dest), ref, s.get("prompt", ""), ask_json
+                        str(retry_dest), ref, s.get("prompt", ""), ask_vision_json
                     )
                     if (retry_report.get("score") or 0) >= (visual_report.get("score") or 0):
                         dest.unlink(missing_ok=True)
@@ -1438,7 +1451,7 @@ async def produce(v, s, action, work, progress):
             ref = batch._resolve_character_ref_data_uri(ref)
         progress(idx, "AI Vision đang chấm điểm đồng nhất")
         s["visual_qc"] = await qc.evaluate_visual_consistency(
-            str(frame_path), ref, s.get("prompt", ""), ask_json
+            str(frame_path), ref, s.get("prompt", ""), ask_vision_json
         )
     elif action in ("speech", "emphasis"):
         if action == "emphasis":
